@@ -29,6 +29,8 @@ in this app (see main.py's /api/cart).
 """
 
 import os
+import time
+import asyncio
 import httpx
 
 import swiggy_token_store
@@ -60,6 +62,19 @@ if not _state["access_token"]:
     saved = swiggy_token_store.load()
     if saved:
         _state.update(saved)
+
+# In-memory cache of real Swiggy search_menu responses: {cache_key: (ts, items)}.
+# Prevents hammering Swiggy (which aggressively returns HTTP 429) when users
+# toggle Veg/Non-veg/Jain filters, rebuild plans, or open Swap on multiple
+# meal slots. On a 429/transient error, a stale real entry is preferred over
+# dropping back to mock placeholder data.
+MENU_CACHE_TTL_SECONDS = 300.0
+_menu_cache: dict[str, tuple[float, list[dict]]] = {}
+
+# The hackathon test account has zero saved Swiggy addresses, so calling
+# get_addresses on every cold start wastes a rate-limit slot before falling
+# back to DEFAULT_LAT/LNG anyway. Set SWIGGY_USE_SAVED_ADDRESS=true to opt in.
+USE_SAVED_ADDRESS = os.environ.get("SWIGGY_USE_SAVED_ADDRESS", "false").lower() == "true"
 
 
 class SwiggyMCPUnavailable(Exception):
@@ -145,6 +160,19 @@ async def _call_tool(tool_name: str, arguments: dict) -> dict:
         except ValueError:
             pass
 
+        if resp.status_code == 429:
+            retry_after = 1.0
+            try:
+                retry_after = min(2.0, float(resp.headers.get("Retry-After", "1.0")))
+            except ValueError:
+                pass
+            await asyncio.sleep(retry_after)
+            resp = await _post_tool_call(tool_name, arguments)
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+
         if resp.status_code >= 400 or _is_auth_error(resp.status_code, data):
             if _is_auth_error(resp.status_code, data) and await _refresh_token():
                 resp = await _post_tool_call(tool_name, arguments)
@@ -209,6 +237,8 @@ async def get_addresses() -> list[dict]:
 
 
 async def _resolve_address_id() -> str | None:
+    if not USE_SAVED_ADDRESS:
+        return None
     # Cache the outcome even when it's "no address found" — without this,
     # an account with zero saved addresses called get_addresses on every
     # single request (every plan generated, every meal slot), which is
@@ -283,22 +313,29 @@ async def try_live_menu_for_slot(
     query: str | None = None,
     limit: int = 20,
 ) -> list[dict] | None:
-    """Best-effort: resolves the user's saved address (or the fallback
-    coordinates), searches real menu items (for `query` if provided, else
-    the short `_MEAL_QUERY_TERMS` pool), and reshapes them to this app's
+    """Best-effort: searches real menu items (for `query` if provided, else
+    the short `_MEAL_QUERY_TERMS` pool), caches results in-memory to avoid
+    HTTP 429 rate-limits, and reshapes them to this app's
     {id, name, restaurant, price, health, is_veg, jain_likely, ...} shape.
-    Returns None on any failure, so the caller can fall back and surface
-    `last_error`."""
+    If Swiggy temporarily 429s/fails, returns stale cached real items if
+    available before ever falling back to mock data."""
     global last_error
+    clean_query = (query or "").strip()
+    cache_key = clean_query.lower() if clean_query else "__default_pool__"
+    cached = _menu_cache.get(cache_key)
+    now = time.monotonic()
+    if cached and (now - cached[0]) < MENU_CACHE_TTL_SECONDS:
+        last_error = None
+        return cached[1][:limit]
+
     try:
         address_id = await _resolve_address_id()
         raw_items = []
-        clean_query = (query or "").strip()
         if clean_query:
             raw_items = await search_menu(clean_query, address_id)
             if not raw_items:
                 last_error = f"no live results for query '{clean_query}'"
-                return None
+                return cached[1][:limit] if cached else None
         else:
             for term in _MEAL_QUERY_TERMS:
                 raw_items = await search_menu(term, address_id)
@@ -306,13 +343,18 @@ async def try_live_menu_for_slot(
                     break
             if not raw_items:
                 last_error = f"no results for any of {_MEAL_QUERY_TERMS}"
-                return None
+                return cached[1][:limit] if cached else None
 
-        items = [_normalize_live_item(item) for item in raw_items[:limit] if isinstance(item, dict)]
-        last_error = None
-        return items or None
+        items = [_normalize_live_item(item) for item in raw_items if isinstance(item, dict)]
+        if items:
+            _menu_cache[cache_key] = (now, items)
+            last_error = None
+            return items[:limit]
+        return cached[1][:limit] if cached else None
     except SwiggyMCPUnavailable as exc:
         last_error = str(exc)
+        if cached:
+            return cached[1][:limit]
         return None
 
 
