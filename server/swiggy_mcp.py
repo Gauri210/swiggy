@@ -209,10 +209,21 @@ async def get_addresses() -> list[dict]:
 
 
 async def _resolve_address_id() -> str | None:
-    if _state.get("address_id"):
-        return _state["address_id"]
-    addresses = await get_addresses()
+    # Cache the outcome even when it's "no address found" — without this,
+    # an account with zero saved addresses called get_addresses on every
+    # single request (every plan generated, every meal slot), which is
+    # exactly what burned through Swiggy's rate limit (429s) during
+    # testing. One lookup per server instance lifetime is enough; we fall
+    # back to DEFAULT_LAT/LNG regardless once we know there's no address.
+    if _state.get("address_resolved"):
+        return _state.get("address_id")
+    try:
+        addresses = await get_addresses()
+    except SwiggyMCPUnavailable:
+        addresses = []
+    _state["address_resolved"] = True
     if not addresses:
+        _state["address_id"] = None
         return None
     first = addresses[0]
     addr_id = first.get("id") or first.get("addressId")
