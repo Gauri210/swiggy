@@ -178,6 +178,26 @@ async def _call_tool(tool_name: str, arguments: dict) -> dict:
         raise SwiggyMCPUnavailable(f"{tool_name}: {exc}") from exc
 
 
+async def call_tool_raw(tool_name: str, arguments: dict) -> dict:
+    """Debug-only: returns the FULL {success, data, message} envelope
+    (unlike _call_tool, which returns only `data`) so callers can see
+    Swiggy's `message` field too, e.g. from /api/swiggy-status."""
+    if not _state["access_token"]:
+        raise SwiggyMCPUnavailable("no Swiggy token configured (env var or local login)")
+    resp = await _post_tool_call(tool_name, arguments)
+    data = resp.json()
+    if resp.status_code >= 400 or "error" in data:
+        raise SwiggyMCPUnavailable(f"HTTP {resp.status_code} / {data.get('error')}")
+    result = data.get("result", {})
+    structured = result.get("structuredContent")
+    if structured is None:
+        content = result.get("content") or []
+        if content and isinstance(content[0], dict) and "text" in content[0]:
+            import json
+            structured = json.loads(content[0]["text"])
+    return structured or {}
+
+
 async def get_addresses() -> list[dict]:
     """Returns the authenticated user's saved Swiggy addresses."""
     data = await _call_tool("get_addresses", {})
@@ -231,16 +251,18 @@ def _first(d: dict, *keys, default=None):
     return default
 
 
-# search_menu's `query` is a dish name, not a meal category — "lunch" or
-# "dinner" literally returns nothing. Map each meal slot to a representative
-# dish term instead. Mess Gap tries each term in order and stops at the
-# first one that returns results, for a bit of variety across calls.
-_MEAL_QUERY_TERMS = {
-    "Breakfast": ["poha", "idli", "upma", "paratha"],
-    "Lunch": ["thali", "rice bowl", "dal rice"],
-    "Snacks": ["sandwich", "samosa", "vada pav"],
-    "Dinner": ["roti sabzi", "biryani", "thali"],
-}
+# search_menu's `query` is a dish name (a required, non-empty field), not a
+# meal category — "lunch" or "dinner" literally returns nothing. Rather
+# than narrowing to a few meal-specific dishes (which risks zero matches
+# for any one term), every meal slot searches this same wide, generic
+# pool of common terms and keeps going until something comes back, so the
+# app surfaces whatever is actually available nearby instead of being
+# limited to a short guessed list.
+_MEAL_QUERY_TERMS = [
+    "combo", "meal", "thali", "rice", "roti", "biryani", "curry",
+    "sandwich", "roll", "paratha", "dosa", "idli", "noodles", "pizza",
+    "burger", "salad", "wrap", "momos", "chaat", "paneer",
+]
 
 
 async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
@@ -256,7 +278,7 @@ async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
     try:
         address_id = await _resolve_address_id()
         raw_items = []
-        for term in _MEAL_QUERY_TERMS.get(meal_type, [meal_type.lower()]):
+        for term in _MEAL_QUERY_TERMS:
             raw_items = await search_menu(term, address_id)
             if raw_items:
                 break
