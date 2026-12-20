@@ -1,5 +1,26 @@
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+const BUDGET_PRESETS = [
+  { value: 1500, label: "₹1,500 Tight" },
+  { value: 2400, label: "₹2,400 Balanced" },
+  { value: 3500, label: "₹3,500 Comfort" },
+];
+
+function presetSkipped(kind) {
+  const s = {};
+  if (kind === "weekday_dinners") {
+    for (let d = 0; d < 5; d++) s[`${d}-Dinner`] = true;
+  } else if (kind === "weekends") {
+    for (const d of [5, 6]) {
+      s[`${d}-Lunch`] = true;
+      s[`${d}-Dinner`] = true;
+    }
+  } else if (kind === "all_lunches") {
+    for (let d = 0; d < 7; d++) s[`${d}-Lunch`] = true;
+  }
+  return s;
+}
+
 export default function Setup({
   monthlyBudget,
   setMonthlyBudget,
@@ -42,6 +63,41 @@ export default function Setup({
           className="font-tabular border border-neutral-200 rounded-lg px-3 py-2.5 focus:outline-none focus:ring-2 focus:ring-swiggy-orange"
         />
         <p className="text-xs text-neutral-500">About ₹{weeklyBudget.toLocaleString("en-IN")} a week.</p>
+        <div className="flex gap-1.5 flex-wrap pt-0.5">
+          {BUDGET_PRESETS.map((p) => (
+            <button
+              key={p.value}
+              type="button"
+              onClick={() => setMonthlyBudget(p.value)}
+              className={`text-[11px] px-2.5 py-1 rounded-full border font-medium transition ${
+                monthlyBudget === p.value
+                  ? "bg-swiggy-orange-soft border-swiggy-orange text-swiggy-orange-dark font-semibold"
+                  : "bg-white border-neutral-200 text-neutral-600 hover:border-swiggy-orange"
+              }`}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex gap-1.5 flex-wrap items-center">
+        <span className="text-[11px] text-neutral-400 mr-0.5">Quick fill:</span>
+        {[
+          { id: "weekday_dinners", label: "Weekday dinners" },
+          { id: "weekends", label: "Weekends" },
+          { id: "all_lunches", label: "All lunches" },
+          { id: "clear", label: "Clear" },
+        ].map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => setSkipped(presetSkipped(p.id))}
+            className="text-[11px] px-2 py-0.5 rounded-md border border-neutral-200 bg-neutral-50 text-neutral-600 hover:border-swiggy-orange hover:text-swiggy-orange-dark transition"
+          >
+            {p.label}
+          </button>
+        ))}
       </div>
 
       <div

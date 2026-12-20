@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { DietBadge, DishTile, RatingPill } from "../components/DishVisuals";
 
 const DIET_OPTIONS = [
   { id: "all", label: "All" },
@@ -23,30 +24,12 @@ const PRICE_OPTIONS = [
 
 const QUICK_CRAVINGS = ["biryani", "thali", "paneer", "rice", "roti"];
 
-function DietBadge({ item }) {
-  if (item.jain_likely) {
-    return (
-      <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-        Veg · Likely Jain
-      </span>
-    );
-  }
-  if (item.is_veg === true) {
-    return (
-      <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-green-50 text-green-700 border border-green-200">
-        Veg
-      </span>
-    );
-  }
-  if (item.is_veg === false) {
-    return (
-      <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200">
-        Non-veg
-      </span>
-    );
-  }
-  return null;
-}
+const SORT_OPTIONS = [
+  { id: "recommended", label: "Recommended" },
+  { id: "price_asc", label: "Price ↑" },
+  { id: "health", label: "Healthiest" },
+  { id: "rating", label: "Top rated" },
+];
 
 export default function Discover({
   weeklyBudget,
@@ -66,6 +49,7 @@ export default function Discover({
   const [query, setQuery] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
   const [maxPrice, setMaxPrice] = useState(null);
+  const [sortBy, setSortBy] = useState("recommended");
   const [results, setResults] = useState([]);
   const [restaurants, setRestaurants] = useState([]);
   const [activeRestaurant, setActiveRestaurant] = useState(null);
@@ -137,9 +121,15 @@ export default function Discover({
     }
   }, [diet, browseMode]);
 
-  const filteredResults = maxPrice
+  const filteredResults = (maxPrice
     ? results.filter((item) => item.price <= maxPrice)
-    : results;
+    : [...results]
+  ).sort((a, b) => {
+    if (sortBy === "price_asc") return (a.price || 0) - (b.price || 0);
+    if (sortBy === "health") return (b.health || 0) - (a.health || 0) || (a.price || 0) - (b.price || 0);
+    if (sortBy === "rating") return (Number(b.rating) || 0) - (Number(a.rating) || 0);
+    return 0;
+  });
 
   const avgBudgetPerMeal = skipCount ? Math.round(weeklyBudget / skipCount) : 0;
 
@@ -338,6 +328,30 @@ export default function Discover({
             ))}
           </div>
         </div>
+
+        {(browseMode === "dishes" || activeRestaurant) && (
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500">
+              Sort
+            </span>
+            <div className="flex gap-1 flex-wrap">
+              {SORT_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSortBy(opt.id)}
+                  className={`text-[11px] px-2 py-0.5 rounded-md border font-medium transition ${
+                    sortBy === opt.id
+                      ? "bg-swiggy-dark text-white border-swiggy-dark"
+                      : "bg-white text-neutral-600 border-neutral-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {diet === "jain" && (
@@ -429,7 +443,6 @@ export default function Discover({
             const metaParts = [
               item.restaurant,
               item.restaurant_area,
-              item.rating ? `★ ${item.rating}` : null,
               item.distance_km ? `${item.distance_km} km` : null,
               item.delivery_time,
             ].filter(Boolean);
@@ -437,13 +450,15 @@ export default function Discover({
             return (
               <div
                 key={item.id}
-                className={`border rounded-xl p-3 flex justify-between items-start gap-2 transition ${
+                className={`border rounded-xl p-3 flex items-start gap-2.5 transition ${
                   pinned ? "border-swiggy-orange bg-swiggy-orange-soft/50" : "border-neutral-200"
                 }`}
               >
-                <div className="min-w-0">
+                <DishTile name={item.name} />
+                <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <DietBadge item={item} />
+                    <RatingPill rating={item.rating} />
                     <span
                       className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
                         item.health >= 4 ? "bg-green-50 text-good" : "bg-amber-50 text-warn"
@@ -452,8 +467,10 @@ export default function Discover({
                       Health {item.health}/5
                     </span>
                   </div>
-                  <div className="font-semibold text-sm text-swiggy-dark mt-1">{item.name}</div>
-                  <div className="text-xs text-neutral-500 mt-0.5">{metaParts.join(" · ")}</div>
+                  <div className="font-semibold text-sm text-swiggy-dark mt-1 leading-snug">
+                    {item.name}
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">{metaParts.join(" · ")}</div>
                 </div>
                 <div className="text-right shrink-0 flex flex-col items-end gap-1.5">
                   <div className="font-tabular font-semibold text-sm">₹{item.price}</div>
