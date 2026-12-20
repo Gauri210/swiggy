@@ -69,7 +69,7 @@ async def swiggy_status():
         return {"token_set": True, "live": False, "step": "get_addresses", "detail": str(exc)}
     try:
         address_id = (addresses[0].get("id") or addresses[0].get("addressId")) if addresses else None
-        items = await search_menu("lunch", address_id)
+        items = await search_menu("biryani", address_id)
         return {
             "token_set": True,
             "live": True,

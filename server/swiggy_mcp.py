@@ -231,9 +231,22 @@ def _first(d: dict, *keys, default=None):
     return default
 
 
+# search_menu's `query` is a dish name, not a meal category — "lunch" or
+# "dinner" literally returns nothing. Map each meal slot to a representative
+# dish term instead. Mess Gap tries each term in order and stops at the
+# first one that returns results, for a bit of variety across calls.
+_MEAL_QUERY_TERMS = {
+    "Breakfast": ["poha", "idli", "upma", "paratha"],
+    "Lunch": ["thali", "rice bowl", "dal rice"],
+    "Snacks": ["sandwich", "samosa", "vada pav"],
+    "Dinner": ["roti sabzi", "biryani", "thali"],
+}
+
+
 async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
-    """Best-effort: resolves the user's saved address, searches real menu
-    items for this meal type, and reshapes them to this app's
+    """Best-effort: resolves the user's saved address (or the fallback
+    coordinates), searches real menu items for dish terms matching this
+    meal slot, and reshapes them to this app's
     {id, name, restaurant, price, health} shape. Field names are read
     defensively since Swiggy's exact response schema for search_menu isn't
     published beyond {success, data, message} — if this keeps returning
@@ -242,7 +255,11 @@ async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
     Returns None on any failure, so the caller uses mock data instead."""
     try:
         address_id = await _resolve_address_id()
-        raw_items = await search_menu(meal_type.lower(), address_id)
+        raw_items = []
+        for term in _MEAL_QUERY_TERMS.get(meal_type, [meal_type.lower()]):
+            raw_items = await search_menu(term, address_id)
+            if raw_items:
+                break
         items = []
         for item in raw_items[:6]:
             if not isinstance(item, dict):
