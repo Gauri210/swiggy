@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from data import MOCK_MENU, MEALS, DAYS, PICKUP_POINTS, DELIVERY_FEE_ALONE, DELIVERY_FEE_BATCHED, CARTS, SURVEY_STATS
-from planner import build_plan
+from planner import build_plan, filter_by_diet, VALID_DIETS
 from swiggy_mcp import try_live_menu_for_slot, search_menu, get_addresses, SwiggyMCPUnavailable, call_tool_raw, DEFAULT_LAT, DEFAULT_LNG, _MEAL_QUERY_TERMS
 import swiggy_mcp
 from chat import chat_reply, ChatUnavailable
@@ -68,8 +68,10 @@ async def swiggy_status():
         addresses = await get_addresses()
     except SwiggyMCPUnavailable as exc:
         return {"token_set": True, "live": False, "step": "get_addresses", "detail": str(exc)}
-        address_id = (addresses[0].get("id") or addresses[0].get("addressId")) if addresses else None
-        # Try the SAME wide term pool the real app uses (not one hardcoded
+
+    address_id = (addresses[0].get("id") or addresses[0].get("addressId")) if addresses else None
+    try:
+        # Try the SAME short term pool the real app uses (not one hardcoded
         # term), and report every attempt's envelope so we can see exactly
         # which terms Swiggy finds something for, if any.
         attempts = []
@@ -88,7 +90,7 @@ async def swiggy_status():
             "token_set": True,
             "live": True,
             "address_count": len(addresses),
-            "attempts": attempts,  # one entry per term tried, in order
+            "attempts": attempts,
         }
     except SwiggyMCPUnavailable as exc:
         return {"token_set": True, "live": False, "step": "search_menu", "address_count": len(addresses), "detail": str(exc)}
@@ -108,25 +110,55 @@ def meta():
 
 
 @app.get("/api/search")
-async def search(meal: str):
+async def search(meal: str, q: str = "", diet: str = "all"):
     """Returns menu options for one meal type (Breakfast/Lunch/Snacks/Dinner).
-    Tries Swiggy MCP first; falls back to mock data silently, flagging the
-    source so the frontend can show a small "live" vs "sample" indicator."""
+    Tries Swiggy MCP first (searching `q` directly when provided); falls back
+    to mock data only if live Swiggy data fails, flagging `source` and
+    `live_data_detail`."""
     if meal not in MEALS:
         raise HTTPException(400, f"meal must be one of {MEALS}")
+    clean_diet = (diet or "all").lower()
+    if clean_diet not in VALID_DIETS:
+        raise HTTPException(400, f"diet must be one of {list(VALID_DIETS)}")
+    clean_q = (q or "").strip()
+
     try:
-        live = await try_live_menu_for_slot(meal)
+        live = await try_live_menu_for_slot(meal, query=clean_q or None)
         if live:
-            return {"meal": meal, "items": live, "source": "swiggy_mcp"}
+            filtered = filter_by_diet(live, clean_diet)
+            return {
+                "meal": meal,
+                "query": clean_q,
+                "diet": clean_diet,
+                "items": filtered,
+                "source": "swiggy_mcp",
+            }
     except SwiggyMCPUnavailable:
         pass
-    return {"meal": meal, "items": MOCK_MENU[meal], "source": "mock"}
+
+    fallback = MOCK_MENU[meal]
+    if clean_q:
+        ql = clean_q.lower()
+        fallback = [
+            item for item in fallback
+            if ql in item["name"].lower() or ql in item["restaurant"].lower()
+        ]
+    fallback = filter_by_diet(fallback, clean_diet)
+    return {
+        "meal": meal,
+        "query": clean_q,
+        "diet": clean_diet,
+        "items": fallback,
+        "source": "mock",
+        "live_data_detail": swiggy_mcp.last_error,
+    }
 
 
 class RecommendRequest(BaseModel):
     weekly_budget: float
     skipped_slots: list[dict]  # [{"day": "Mon", "meal": "Dinner"}, ...]
-    use_live_data: bool = False
+    use_live_data: bool = True
+    diet: str = "all"
 
 
 @app.post("/api/recommend")
@@ -138,23 +170,28 @@ async def recommend(req: RecommendRequest):
     for s in req.skipped_slots:
         if s.get("meal") not in MEALS or s.get("day") not in DAYS:
             raise HTTPException(400, f"invalid slot: {s}")
+    clean_diet = (req.diet or "all").lower()
+    if clean_diet not in VALID_DIETS:
+        raise HTTPException(400, f"diet must be one of {list(VALID_DIETS)}")
 
     menu_by_meal = None
     source = "mock"
     if req.use_live_data:
         menu_by_meal = {}
-        any_live = False
-        for meal in {s["meal"] for s in req.skipped_slots}:
-            try:
-                live = await try_live_menu_for_slot(meal)
-            except SwiggyMCPUnavailable:
-                live = None
-            if live:
-                menu_by_meal[meal] = live
-                any_live = True
-        source = "swiggy_mcp" if any_live else "mock"
+        # All meal slots share the same short _MEAL_QUERY_TERMS pool, so fetch
+        # once per /api/recommend call to avoid 4x redundant Swiggy round-trips
+        # (prevents 429 rate-limits and serverless timeouts).
+        unique_meals = list({s["meal"] for s in req.skipped_slots})
+        try:
+            shared_live = await try_live_menu_for_slot(unique_meals[0])
+        except SwiggyMCPUnavailable:
+            shared_live = None
+        if shared_live:
+            for meal in unique_meals:
+                menu_by_meal[meal] = shared_live
+            source = "swiggy_mcp"
 
-    plan = build_plan(req.skipped_slots, req.weekly_budget, menu_by_meal)
+    plan = build_plan(req.skipped_slots, req.weekly_budget, menu_by_meal, diet=clean_diet)
     plan["source"] = source
     if source == "mock" and req.use_live_data:
         # Surfaces WHY it fell back instead of staying a silent mystery.

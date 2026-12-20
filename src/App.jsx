@@ -31,6 +31,7 @@ export default function App() {
   const [skipped, setSkipped] = useState(defaultSkipped());
   const [plan, setPlan] = useState(null);
   const [planLoading, setPlanLoading] = useState(false);
+  const [diet, setDiet] = useState("all");
   const [pickupId, setPickupId] = useState("gate");
   const [cartResult, setCartResult] = useState(null);
 
@@ -49,12 +50,13 @@ export default function App() {
       });
   }
 
-  async function makePlan() {
+  async function makePlan(dietOverride) {
+    const activeDiet = typeof dietOverride === "string" ? dietOverride : diet;
     setPlanLoading(true);
     try {
       // Real Swiggy restaurant/menu data, not the mock fallback — the backend
       // still falls back to mock automatically if Swiggy MCP is unreachable.
-      const result = await api.recommend(weeklyBudget, skippedSlots(), true);
+      const result = await api.recommend(weeklyBudget, skippedSlots(), true, activeDiet);
       setPlan(result);
       setStep("plan");
     } catch (e) {
@@ -63,6 +65,11 @@ export default function App() {
     } finally {
       setPlanLoading(false);
     }
+  }
+
+  async function handleDietChange(nextDiet) {
+    setDiet(nextDiet);
+    await makePlan(nextDiet);
   }
 
   async function swapSlot(index, newItem) {
@@ -145,6 +152,9 @@ export default function App() {
           {step === "plan" && plan && (
             <Plan
               plan={plan}
+              diet={diet}
+              onDietChange={handleDietChange}
+              planLoading={planLoading}
               onBack={() => setStep("setup")}
               onContinue={() => setStep("checkout")}
               onSwap={swapSlot}

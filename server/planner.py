@@ -7,6 +7,21 @@ re-implement it."""
 from data import MOCK_MENU, MEALS
 
 
+VALID_DIETS = ("all", "veg", "non_veg", "jain")
+
+
+def filter_by_diet(options: list[dict], diet: str | None) -> list[dict]:
+    """Filters normalized menu options by diet: all | veg | non_veg | jain."""
+    d = (diet or "all").lower()
+    if d == "veg":
+        return [o for o in options if o.get("is_veg") is True]
+    if d == "non_veg":
+        return [o for o in options if o.get("is_veg") is False]
+    if d == "jain":
+        return [o for o in options if o.get("jain_likely") is True]
+    return options
+
+
 def best_health_choice(options: list[dict]) -> int:
     best = 0
     for i, o in enumerate(options):
@@ -17,16 +32,32 @@ def best_health_choice(options: list[dict]) -> int:
     return best
 
 
-def build_plan(skipped_slots: list[dict], weekly_budget: float, menu_by_meal: dict[str, list[dict]] | None = None) -> dict:
+def build_plan(
+    skipped_slots: list[dict],
+    weekly_budget: float,
+    menu_by_meal: dict[str, list[dict]] | None = None,
+    diet: str = "all",
+) -> dict:
     """skipped_slots: list of {"day": "Mon", "meal": "Dinner"}.
     menu_by_meal: optional override (e.g. from Swiggy MCP); falls back to MOCK_MENU per meal type.
-    Returns {"slots": [...], "total": number, "avg_health": number, "fits_budget": bool}."""
+    diet: optional filter ("all" | "veg" | "non_veg" | "jain").
+    Returns {"slots": [...], "total": number, "avg_health": number, "fits_budget": bool, ...}."""
     menu_by_meal = menu_by_meal or {}
+    clean_diet = (diet or "all").lower()
+    if clean_diet not in VALID_DIETS:
+        clean_diet = "all"
+
     choice: dict[int, int] = {}
     slot_menus = []
+    diet_relaxed = False
     for slot in skipped_slots:
         options = menu_by_meal.get(slot["meal"]) or MOCK_MENU[slot["meal"]]
-        slot_menus.append(options)
+        filtered = filter_by_diet(options, clean_diet)
+        if filtered:
+            slot_menus.append(filtered)
+        else:
+            diet_relaxed = True
+            slot_menus.append(options)
     for i, options in enumerate(slot_menus):
         choice[i] = best_health_choice(options)
 
@@ -66,4 +97,6 @@ def build_plan(skipped_slots: list[dict], weekly_budget: float, menu_by_meal: di
         "avg_health": round(avg_health, 1),
         "fits_budget": grand_total <= weekly_budget,
         "cheapest_possible": cheapest_total,
+        "diet": clean_diet,
+        "diet_relaxed": diet_relaxed,
     }

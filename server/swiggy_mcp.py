@@ -278,47 +278,116 @@ _MEAL_QUERY_TERMS = ["biryani", "thali", "rice", "roti", "paneer"]
 last_error: str | None = None
 
 
-async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
+async def try_live_menu_for_slot(
+    meal_type: str,
+    query: str | None = None,
+    limit: int = 20,
+) -> list[dict] | None:
     """Best-effort: resolves the user's saved address (or the fallback
-    coordinates), searches real menu items for dish terms matching this
-    meal slot, and reshapes them to this app's
-    {id, name, restaurant, price, health} shape. Field names are read
-    defensively since Swiggy's exact response schema for search_menu isn't
-    published beyond {success, data, message} — if this keeps returning
-    None, check /api/swiggy-status's raw sample to see the real field names
-    and adjust `_first(...)`'s candidate keys below.
-    Returns None on any failure, so the caller uses mock data instead."""
+    coordinates), searches real menu items (for `query` if provided, else
+    the short `_MEAL_QUERY_TERMS` pool), and reshapes them to this app's
+    {id, name, restaurant, price, health, is_veg, jain_likely, ...} shape.
+    Returns None on any failure, so the caller can fall back and surface
+    `last_error`."""
     global last_error
     try:
         address_id = await _resolve_address_id()
         raw_items = []
-        for term in _MEAL_QUERY_TERMS:
-            raw_items = await search_menu(term, address_id)
-            if raw_items:
-                break
-        if not raw_items:
-            last_error = f"no results for any of {_MEAL_QUERY_TERMS}"
-            return None
-        items = []
-        for item in raw_items[:6]:
-            if not isinstance(item, dict):
-                continue
-            name = _first(item, "name", "dishName", "itemName", default="Menu item")
-            price = _first(item, "price", "finalPrice", "itemPrice", default=0)
-            restaurant = _first(item, "restaurant", "restaurantName", "outletName", default="Restaurant")
-            item_id = _first(item, "id", "itemId", "dishId", default=f"{restaurant}-{name}")
-            items.append({
-                "id": item_id,
-                "name": name,
-                "restaurant": restaurant,
-                "price": price,
-                "health": _estimate_health(name),
-            })
+        clean_query = (query or "").strip()
+        if clean_query:
+            raw_items = await search_menu(clean_query, address_id)
+            if not raw_items:
+                last_error = f"no live results for query '{clean_query}'"
+                return None
+        else:
+            for term in _MEAL_QUERY_TERMS:
+                raw_items = await search_menu(term, address_id)
+                if raw_items:
+                    break
+            if not raw_items:
+                last_error = f"no results for any of {_MEAL_QUERY_TERMS}"
+                return None
+
+        items = [_normalize_live_item(item) for item in raw_items[:limit] if isinstance(item, dict)]
         last_error = None
         return items or None
     except SwiggyMCPUnavailable as exc:
         last_error = str(exc)
         return None
+
+
+def _normalize_live_item(item: dict) -> dict:
+    name = _first(item, "name", "dishName", "itemName", default="Menu item")
+    price = _first(item, "price", "finalPrice", "itemPrice", default=0)
+    try:
+        price = round(float(price))
+    except (TypeError, ValueError):
+        price = 0
+    restaurant = _first(
+        item, "restaurant_name", "restaurant", "restaurantName", "outletName", default="Restaurant"
+    )
+    item_id = _first(
+        item, "menu_item_id", "id", "itemId", "dishId", default=f"{restaurant}-{name}"
+    )
+    is_veg_raw = item.get("isVeg")
+    if isinstance(is_veg_raw, bool):
+        is_veg = is_veg_raw
+    else:
+        is_veg = _estimate_is_veg(name)
+
+    normalized = {
+        "id": str(item_id),
+        "name": name,
+        "restaurant": restaurant,
+        "price": price,
+        "health": _estimate_health(name),
+        "is_veg": is_veg,
+        "jain_likely": _estimate_jain(name, is_veg),
+    }
+    area = _first(item, "restaurant_area", "area")
+    if area is not None:
+        normalized["restaurant_area"] = area
+    rating = _first(item, "rating", "restaurant_rating")
+    if rating is not None:
+        normalized["rating"] = rating
+    distance_km = _first(item, "distanceKm", "distance_km")
+    if distance_km is not None:
+        normalized["distance_km"] = distance_km
+    delivery_time = _first(item, "deliveryTimeRange", "delivery_time")
+    if delivery_time is not None:
+        normalized["delivery_time"] = delivery_time
+    return normalized
+
+
+_NON_VEG_WORDS = (
+    "chicken", "mutton", "lamb", "fish", "prawn", "shrimp", "crab",
+    "egg", "keema", "meat", "beef", "pork", "bacon", "sausage", "non-veg", "non veg",
+)
+
+_NON_JAIN_WORDS = _NON_VEG_WORDS + (
+    "onion", "pyaaz", "pyaz", "kanda", "garlic", "lasoon", "lahsun", "lehsun",
+    "potato", "aloo", "alu", "ginger", "adrak", "carrot", "gajar",
+    "radish", "mooli", "beet", "mushroom", "turmeric root",
+)
+
+
+def _estimate_is_veg(dish_name: str) -> bool:
+    """Fallback only when Swiggy omits `isVeg`."""
+    name = (dish_name or "").lower()
+    return not any(w in name for w in _NON_VEG_WORDS)
+
+
+def _estimate_jain(dish_name: str, is_veg: bool) -> bool:
+    """Heuristic only — Swiggy's API has no native Jain flag.
+    Requires `is_veg` to be True and excludes dish names mentioning common
+    non-Jain root vegetables/alliums or non-veg ingredients. Do NOT treat
+    as guaranteed-accurate; restaurants must confirm Jain preparation."""
+    if not is_veg:
+        return False
+    name = (dish_name or "").lower()
+    if "jain" in name:
+        return True
+    return not any(w in name for w in _NON_JAIN_WORDS)
 
 
 def _estimate_health(dish_name: str) -> int:
