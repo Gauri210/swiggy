@@ -52,7 +52,9 @@ export default function App() {
   async function makePlan() {
     setPlanLoading(true);
     try {
-      const result = await api.recommend(weeklyBudget, skippedSlots());
+      // Real Swiggy restaurant/menu data, not the mock fallback — the backend
+      // still falls back to mock automatically if Swiggy MCP is unreachable.
+      const result = await api.recommend(weeklyBudget, skippedSlots(), true);
       setPlan(result);
       setStep("plan");
     } catch (e) {
