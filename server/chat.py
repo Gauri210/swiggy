@@ -14,7 +14,7 @@ from groq import Groq, GroqError
 
 from data import MEALS, DAYS, PICKUP_POINTS, DELIVERY_FEE_ALONE, DELIVERY_FEE_BATCHED, MOCK_MENU, RESTAURANTS, BMI_GUIDANCE
 from planner import build_plan
-from swiggy_mcp import try_live_menu_for_slot, SwiggyMCPUnavailable
+from swiggy_mcp import try_live_menu_for_slot, search_menu, SwiggyMCPUnavailable
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
@@ -24,13 +24,17 @@ _client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 # Kept short on purpose — fewer prompt tokens per request on a free/limited
 # Groq key. Rules stay as compact bullets, no filler sentences.
 SYSTEM_PROMPT = """Mess Gap assistant (Food for Thought 2.0 hostel meal planner). Help with: \
-healthy picks, group-order/pickup-point savings, general food recs, restaurant info, cuisine \
-filters, nutrition facts, budget-fit recs, BMI-based recs.
+healthy picks, group orders/bill-splitting, pickup-point savings, general food recs, restaurant \
+info, cuisine search, nutrition facts, budget-fit recs, BMI-based recs.
 
 Rules:
 - Use tools for all menu/price/nutrition/restaurant facts. Never invent a dish, price, or number.
+- Tool results have a "source" field ("swiggy_mcp" or "mock"). If it's "mock", you may mention
+  once that prices are sample data — don't repeat this every message.
+- Nutrition (calories/protein) is only available for sample dishes, not real Swiggy items. If
+  asked about a real Swiggy dish's nutrition, say Swiggy doesn't expose that, don't guess a number.
 - Reply in 1-3 short sentences. No fluff, no repeating the question.
-- Ask for exactly one missing input (budget, meal, or BMI) only if a tool needs it.
+- Ask for exactly one missing input (budget, meal, people count, or BMI) only if a tool needs it.
 - Checkout is always simulated — never claim a real order was placed.
 """
 
@@ -93,11 +97,11 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "restaurant_info",
-            "description": "Get cuisine and a short note for a restaurant name that appears in the menu data.",
+            "description": "Get info about a restaurant: cuisine/note for a known sample restaurant, or a live rating/area/delivery-time lookup by searching its name on Swiggy.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Restaurant name, e.g. 'Fresh Bowl'"},
+                    "name": {"type": "string", "description": "Restaurant name, e.g. 'Fresh Bowl' or 'Punjab Depot'"},
                 },
                 "required": ["name"],
             },
@@ -107,12 +111,12 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "filter_by_cuisine",
-            "description": "List menu items of a given cuisine (e.g. Indian, Continental), optionally for one meal slot.",
+            "description": "Find dishes of a given cuisine or dish name (e.g. Indian, biryani, pizza). Tries real Swiggy search first, falls back to sample menu data.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "cuisine": {"type": "string", "description": "Cuisine to filter by, e.g. 'Indian'"},
-                    "meal": {"type": "string", "enum": MEALS, "description": "Optional: restrict to one meal slot"},
+                    "cuisine": {"type": "string", "description": "Cuisine or dish term to search, e.g. 'Indian' or 'biryani'"},
+                    "meal": {"type": "string", "enum": MEALS, "description": "Optional: restrict to one meal slot (sample data only)"},
                 },
                 "required": ["cuisine"],
             },
@@ -122,13 +126,28 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "nutrition_lookup",
-            "description": "Get calories and protein for a specific dish by its item id (from a prior search/plan result).",
+            "description": "Get calories and protein for a specific SAMPLE dish by its item id (from a sample-menu search/plan result). Does not work for real Swiggy items — Swiggy doesn't expose nutrition data.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "item_id": {"type": "string", "description": "Dish id, e.g. 'd2'"},
                 },
                 "required": ["item_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "group_order",
+            "description": "Split a shared order's bill across a group, after batched-pickup delivery savings. Use when students are ordering together / splitting a bill / coordinating a group order.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "food_total": {"type": "number", "description": "Total food cost for the whole group order, in rupees"},
+                    "people_count": {"type": "integer", "description": "Number of people splitting the order"},
+                },
+                "required": ["food_total", "people_count"],
             },
         },
     },
@@ -180,26 +199,79 @@ async def _run_tool(name: str, args: dict) -> dict:
         }
 
     if name == "restaurant_info":
+        # Sample data first (has a real cuisine/note we authored) — if it's
+        # not one of our 9 sample restaurants, try a live Swiggy search by
+        # name instead of just saying "unknown".
         info = RESTAURANTS.get(args["name"])
-        return info or {"error": "unknown restaurant"}
+        if info:
+            return {**info, "source": "mock"}
+        try:
+            results = await search_menu(args["name"])
+        except SwiggyMCPUnavailable:
+            results = []
+        if results:
+            matches = [r for r in results if isinstance(r, dict) and r.get("restaurant_name") == args["name"]]
+            pool = matches or results[:1]
+            sample = pool[0]
+            return {
+                "name": sample.get("restaurant_name", args["name"]),
+                "area": sample.get("restaurant_area"),
+                "rating": sample.get("restaurant_rating"),
+                "rating_count": sample.get("restaurant_rating_count"),
+                "delivery_time": sample.get("deliveryTimeRange"),
+                "source": "swiggy_mcp",
+            }
+        return {"error": "restaurant not found in sample data or live search"}
 
     if name == "filter_by_cuisine":
-        cuisine = args["cuisine"].lower()
+        cuisine = args["cuisine"]
+        try:
+            live_results = await search_menu(cuisine)
+        except SwiggyMCPUnavailable:
+            live_results = []
+        if live_results:
+            items = [{
+                "name": r.get("name"), "restaurant": r.get("restaurant_name"),
+                "price": r.get("price"), "rating": r.get("rating"),
+            } for r in live_results[:8] if isinstance(r, dict)]
+            return {"cuisine": cuisine, "items": items, "source": "swiggy_mcp"}
+
+        cuisine_l = cuisine.lower()
         meals = [args["meal"]] if args.get("meal") else MEALS
         hits = []
         for meal in meals:
             for item in MOCK_MENU[meal]:
-                if cuisine in item["cuisine"].lower():
+                if cuisine_l in item["cuisine"].lower():
                     hits.append({**item, "meal": meal})
-        return {"cuisine": args["cuisine"], "items": hits}
+        return {"cuisine": cuisine, "items": hits, "source": "mock"}
 
     if name == "nutrition_lookup":
         for meal_items in MOCK_MENU.values():
             for item in meal_items:
                 if item["id"] == args["item_id"]:
                     return {"name": item["name"], "calories": item["calories"],
-                            "protein_g": item["protein_g"], "health": item["health"]}
-        return {"error": "unknown item_id"}
+                            "protein_g": item["protein_g"], "health": item["health"], "source": "mock"}
+        return {"error": "unknown item_id — nutrition is only available for sample-menu dishes, not real Swiggy items"}
+
+    if name == "group_order":
+        n = max(1, args["people_count"])
+        food_total = args["food_total"]
+        delivery = DELIVERY_FEE_BATCHED  # one batched delivery for the whole group order
+        per_person_food = round(food_total / n, 2)
+        per_person_delivery = round(delivery / n, 2)
+        per_person_total = round(per_person_food + per_person_delivery, 2)
+        alone_per_person = round(food_total / n + DELIVERY_FEE_ALONE, 2)
+        return {
+            "people_count": n,
+            "food_total": food_total,
+            "delivery_batched": delivery,
+            "per_person_food": per_person_food,
+            "per_person_delivery": per_person_delivery,
+            "per_person_total": per_person_total,
+            "per_person_if_ordered_alone": alone_per_person,
+            "per_person_savings": round(alone_per_person - per_person_total, 2),
+            "pickup_points": PICKUP_POINTS,
+        }
 
     if name == "bmi_recommendation":
         h_m = args["height_cm"] / 100

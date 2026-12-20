@@ -33,7 +33,7 @@ from pydantic import BaseModel
 
 from data import MOCK_MENU, MEALS, DAYS, PICKUP_POINTS, DELIVERY_FEE_ALONE, DELIVERY_FEE_BATCHED, CARTS, SURVEY_STATS
 from planner import build_plan
-from swiggy_mcp import try_live_menu_for_slot, search_menu, get_addresses, SwiggyMCPUnavailable, call_tool_raw, DEFAULT_LAT, DEFAULT_LNG
+from swiggy_mcp import try_live_menu_for_slot, search_menu, get_addresses, SwiggyMCPUnavailable, call_tool_raw, DEFAULT_LAT, DEFAULT_LNG, _MEAL_QUERY_TERMS
 from chat import chat_reply, ChatUnavailable
 
 app = FastAPI(title="Mess Gap API", version="1.0.0")
@@ -67,25 +67,27 @@ async def swiggy_status():
         addresses = await get_addresses()
     except SwiggyMCPUnavailable as exc:
         return {"token_set": True, "live": False, "step": "get_addresses", "detail": str(exc)}
-    try:
         address_id = (addresses[0].get("id") or addresses[0].get("addressId")) if addresses else None
-        args = {"query": "biryani"}
-        if address_id:
-            args["addressId"] = address_id
-        else:
-            args["latitude"] = DEFAULT_LAT
-            args["longitude"] = DEFAULT_LNG
-        # Bypass search_menu's list-normalization entirely here so we see
-        # Swiggy's true, unmodified `data` object — if normalization is
-        # wrong, this is where we'd see it (e.g. a different key name, or
-        # data nested one level deeper than expected).
-        envelope = await call_tool_raw("search_menu", args)
+        # Try the SAME wide term pool the real app uses (not one hardcoded
+        # term), and report every attempt's envelope so we can see exactly
+        # which terms Swiggy finds something for, if any.
+        attempts = []
+        for term in _MEAL_QUERY_TERMS:
+            args = {"query": term}
+            if address_id:
+                args["addressId"] = address_id
+            else:
+                args["latitude"] = DEFAULT_LAT
+                args["longitude"] = DEFAULT_LNG
+            envelope = await call_tool_raw("search_menu", args)
+            attempts.append({"query": term, "envelope": envelope})
+            if envelope.get("data"):
+                break
         return {
             "token_set": True,
             "live": True,
             "address_count": len(addresses),
-            "args_sent": args,
-            "envelope": envelope,  # full {success, data, message} — unfiltered
+            "attempts": attempts,  # one entry per term tried, in order
         }
     except SwiggyMCPUnavailable as exc:
         return {"token_set": True, "live": False, "step": "search_menu", "address_count": len(addresses), "detail": str(exc)}
