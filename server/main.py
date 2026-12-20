@@ -10,7 +10,7 @@ Endpoints:
   GET  /*               — the React app (frontend/dist), with SPA fallback
 
 Run locally (production-style, one server):
-    ./build.sh && cd backend && uvicorn main:app --port 8000
+    npm run build && cd server && uvicorn main:app --port 8000
 
 Dev with hot reload: see README.md.
 Deploy: see DEPLOY.md at the repo root.
@@ -192,7 +192,7 @@ async def chat(req: ChatRequest):
 # ---------------------------------------------------------------------------
 # Frontend (built React app). Must be registered LAST so it never shadows /api.
 # ---------------------------------------------------------------------------
-FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "dist"
 
 if FRONTEND_DIST.is_dir():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
@@ -213,5 +213,5 @@ else:
         return {
             "name": "Mess Gap API",
             "status": "ok",
-            "frontend": "not built — run ./build.sh (or `npm run build` in frontend/)",
+            "frontend": "not built — run `npm run build`",
         }
