@@ -252,17 +252,19 @@ def _first(d: dict, *keys, default=None):
 
 
 # search_menu's `query` is a dish name (a required, non-empty field), not a
-# meal category — "lunch" or "dinner" literally returns nothing. Rather
-# than narrowing to a few meal-specific dishes (which risks zero matches
-# for any one term), every meal slot searches this same wide, generic
-# pool of common terms and keeps going until something comes back, so the
-# app surfaces whatever is actually available nearby instead of being
-# limited to a short guessed list.
-_MEAL_QUERY_TERMS = [
-    "combo", "meal", "thali", "rice", "roti", "biryani", "curry",
-    "sandwich", "roll", "paratha", "dosa", "idli", "noodles", "pizza",
-    "burger", "salad", "wrap", "momos", "chaat", "paneer",
-]
+# meal category — "lunch" or "dinner" literally returns nothing. Confirmed
+# against the real API: "biryani" reliably returns hundreds of real items
+# near a Mumbai location, so it leads the list. Kept SHORT (not ~20 terms)
+# because each term is a sequential network round-trip and a serverless
+# function has a hard execution time limit — a long sequential search was
+# the actual cause of silent fallback-to-mock in production, not an auth
+# or location problem.
+_MEAL_QUERY_TERMS = ["biryani", "thali", "rice", "roti", "paneer"]
+
+# Set whenever a live lookup fails, so callers (e.g. /api/swiggy-status or
+# /api/recommend) can report *why* it fell back to mock instead of just
+# silently doing so — this was the actual blind spot before.
+last_error: str | None = None
 
 
 async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
@@ -275,6 +277,7 @@ async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
     None, check /api/swiggy-status's raw sample to see the real field names
     and adjust `_first(...)`'s candidate keys below.
     Returns None on any failure, so the caller uses mock data instead."""
+    global last_error
     try:
         address_id = await _resolve_address_id()
         raw_items = []
@@ -282,28 +285,28 @@ async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
             raw_items = await search_menu(term, address_id)
             if raw_items:
                 break
+        if not raw_items:
+            last_error = f"no results for any of {_MEAL_QUERY_TERMS}"
+            return None
         items = []
         for item in raw_items[:6]:
             if not isinstance(item, dict):
                 continue
-            # Confirmed field names from a real /api/swiggy-status sample
-            # (search_menu's actual response, 2026-12-20): name, price,
-            # restaurant_name, menu_item_id. The extra aliases are kept as a
-            # defensive fallback only, in case a future Swiggy response
-            # shape differs — they are NOT guesses this time.
             name = _first(item, "name", "dishName", "itemName", default="Menu item")
             price = _first(item, "price", "finalPrice", "itemPrice", default=0)
-            restaurant = _first(item, "restaurant_name", "restaurant", "restaurantName", "outletName", default="Restaurant")
-            item_id = _first(item, "menu_item_id", "id", "itemId", "dishId", default=f"{restaurant}-{name}")
+            restaurant = _first(item, "restaurant", "restaurantName", "outletName", default="Restaurant")
+            item_id = _first(item, "id", "itemId", "dishId", default=f"{restaurant}-{name}")
             items.append({
-                "id": str(item_id),
+                "id": item_id,
                 "name": name,
                 "restaurant": restaurant,
-                "price": round(float(price)) if price else 0,
+                "price": price,
                 "health": _estimate_health(name),
             })
+        last_error = None
         return items or None
-    except SwiggyMCPUnavailable:
+    except SwiggyMCPUnavailable as exc:
+        last_error = str(exc)
         return None
 
 

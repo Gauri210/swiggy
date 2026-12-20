@@ -34,6 +34,7 @@ from pydantic import BaseModel
 from data import MOCK_MENU, MEALS, DAYS, PICKUP_POINTS, DELIVERY_FEE_ALONE, DELIVERY_FEE_BATCHED, CARTS, SURVEY_STATS
 from planner import build_plan
 from swiggy_mcp import try_live_menu_for_slot, search_menu, get_addresses, SwiggyMCPUnavailable, call_tool_raw, DEFAULT_LAT, DEFAULT_LNG, _MEAL_QUERY_TERMS
+import swiggy_mcp
 from chat import chat_reply, ChatUnavailable
 
 app = FastAPI(title="Mess Gap API", version="1.0.0")
@@ -155,6 +156,9 @@ async def recommend(req: RecommendRequest):
 
     plan = build_plan(req.skipped_slots, req.weekly_budget, menu_by_meal)
     plan["source"] = source
+    if source == "mock" and req.use_live_data:
+        # Surfaces WHY it fell back instead of staying a silent mystery.
+        plan["live_data_detail"] = swiggy_mcp.last_error
     return plan
 
 
