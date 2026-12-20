@@ -286,15 +286,20 @@ async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
         for item in raw_items[:6]:
             if not isinstance(item, dict):
                 continue
+            # Confirmed field names from a real /api/swiggy-status sample
+            # (search_menu's actual response, 2026-12-20): name, price,
+            # restaurant_name, menu_item_id. The extra aliases are kept as a
+            # defensive fallback only, in case a future Swiggy response
+            # shape differs — they are NOT guesses this time.
             name = _first(item, "name", "dishName", "itemName", default="Menu item")
             price = _first(item, "price", "finalPrice", "itemPrice", default=0)
-            restaurant = _first(item, "restaurant", "restaurantName", "outletName", default="Restaurant")
-            item_id = _first(item, "id", "itemId", "dishId", default=f"{restaurant}-{name}")
+            restaurant = _first(item, "restaurant_name", "restaurant", "restaurantName", "outletName", default="Restaurant")
+            item_id = _first(item, "menu_item_id", "id", "itemId", "dishId", default=f"{restaurant}-{name}")
             items.append({
-                "id": item_id,
+                "id": str(item_id),
                 "name": name,
                 "restaurant": restaurant,
-                "price": price,
+                "price": round(float(price)) if price else 0,
                 "health": _estimate_health(name),
             })
         return items or None
