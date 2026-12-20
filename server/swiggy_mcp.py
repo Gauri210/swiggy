@@ -42,6 +42,38 @@ class SwiggyMCPUnavailable(Exception):
     pass
 
 
+# MCP requires an `initialize` handshake (protocol version + client/capabilities)
+# before any `tools/call` is accepted. Without it the server rejects tool
+# calls outright, which this client previously mistook for "unavailable" and
+# silently fell back to mock data on every request, even with a valid token.
+_initialized = False
+
+
+async def _ensure_initialized(client: httpx.AsyncClient) -> None:
+    global _initialized
+    if _initialized:
+        return
+    resp = await client.post(
+        SWIGGY_FOOD_MCP_URL,
+        json={
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "mess-gap", "version": "1.0.0"},
+            },
+        },
+        headers={
+            "Authorization": f"Bearer {_state['access_token']}",
+            "Content-Type": "application/json",
+        },
+    )
+    resp.raise_for_status()
+    _initialized = True
+
+
 async def _refresh_token() -> bool:
     """Tries to refresh the access token using the saved refresh_token.
     Returns True on success (token updated in-memory and on disk), False if
@@ -96,6 +128,7 @@ async def _post_tool_call(tool_name: str, arguments: dict) -> httpx.Response:
         "params": {"name": tool_name, "arguments": arguments},
     }
     async with httpx.AsyncClient(timeout=MCP_TIMEOUT_SECONDS) as client:
+        await _ensure_initialized(client)
         return await client.post(SWIGGY_FOOD_MCP_URL, json=payload, headers=headers)
 
 

@@ -33,7 +33,7 @@ from pydantic import BaseModel
 
 from data import MOCK_MENU, MEALS, DAYS, PICKUP_POINTS, DELIVERY_FEE_ALONE, DELIVERY_FEE_BATCHED, CARTS, SURVEY_STATS
 from planner import build_plan
-from swiggy_mcp import try_live_menu_for_slot, SwiggyMCPUnavailable
+from swiggy_mcp import try_live_menu_for_slot, search_restaurants, SwiggyMCPUnavailable
 from chat import chat_reply, ChatUnavailable
 
 app = FastAPI(title="Mess Gap API", version="1.0.0")
@@ -53,6 +53,21 @@ app.add_middleware(
 @app.get("/api/health")
 def health():
     return {"name": "Mess Gap API", "status": "ok"}
+
+
+@app.get("/api/swiggy-status")
+async def swiggy_status():
+    """Diagnostic: confirms whether live Swiggy MCP data is actually
+    reachable right now, and surfaces the real error instead of the
+    silent mock fallback /api/search uses."""
+    token_set = bool(os.environ.get("SWIGGY_MCP_TOKEN"))
+    if not token_set:
+        return {"token_set": False, "live": False, "detail": "SWIGGY_MCP_TOKEN not set in this environment"}
+    try:
+        restaurants = await search_restaurants("lunch")
+        return {"token_set": True, "live": True, "sample": restaurants[:2]}
+    except SwiggyMCPUnavailable as exc:
+        return {"token_set": True, "live": False, "detail": str(exc)}
 
 
 @app.get("/api/meta")
