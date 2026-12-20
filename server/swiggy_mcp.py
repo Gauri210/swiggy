@@ -65,13 +65,27 @@ async def _ensure_initialized(client: httpx.AsyncClient) -> None:
                 "clientInfo": {"name": "mess-gap", "version": "1.0.0"},
             },
         },
-        headers={
-            "Authorization": f"Bearer {_state['access_token']}",
-            "Content-Type": "application/json",
-        },
+        headers=_mcp_headers(),
     )
     resp.raise_for_status()
+    session_id = resp.headers.get("Mcp-Session-Id")
+    if session_id:
+        _state["session_id"] = session_id
     _initialized = True
+
+
+def _mcp_headers() -> dict:
+    # Streamable-HTTP MCP transport requires Accept to list BOTH media types,
+    # or the server returns 406 Not Acceptable (the bug this client used to
+    # hit on every single call, before any auth/tool logic even ran).
+    headers = {
+        "Authorization": f"Bearer {_state['access_token']}",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if _state.get("session_id"):
+        headers["Mcp-Session-Id"] = _state["session_id"]
+    return headers
 
 
 async def _refresh_token() -> bool:
@@ -117,10 +131,7 @@ def _is_auth_error(status_code: int, data: dict | None) -> bool:
 
 
 async def _post_tool_call(tool_name: str, arguments: dict) -> httpx.Response:
-    headers = {
-        "Authorization": f"Bearer {_state['access_token']}",
-        "Content-Type": "application/json",
-    }
+    headers = _mcp_headers()
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
