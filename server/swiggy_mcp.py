@@ -1,16 +1,31 @@
 """Best-effort Swiggy MCP client.
 
-Mess Gap tries real Swiggy Food MCP data first (restaurant search + menu
-items). If the MCP server is unreachable, unauthenticated, or the call
-fails for any reason, every function falls back to the mock data in
-data.py — the demo must never break because of a network or auth issue.
+Mess Gap tries real Swiggy Food MCP data first (menu items via `search_menu`,
+scoped to the user's saved address). If the MCP server is unreachable,
+unauthenticated, or the call fails for any reason, every function falls back
+to the mock data in data.py — the demo must never break because of a
+network or auth issue.
 
-Swiggy's MCP servers speak the Model Context Protocol over HTTP, documented at:
+Docs (confirmed against the real reference pages, not guessed):
 https://mcp.swiggy.com/builders/docs/start/developer/
+https://mcp.swiggy.com/builders/docs/start/authenticate/
+https://mcp.swiggy.com/builders/docs/reference/food/search_menu/
+https://mcp.swiggy.com/builders/docs/reference/food/get_addresses/
+
+Real shape, per those pages:
+- No `initialize` handshake is documented for this endpoint — each call is
+  a single JSON-RPC `tools/call` POST to mcp.swiggy.com/food.
+- There IS no `search_restaurants` / `get_menu` tool pair (those were
+  guessed in an earlier version of this file and don't exist). The real
+  tool is `search_menu(query, addressId | latitude+longitude, ...)`,
+  which needs a location — so this client first calls `get_addresses` to
+  find the user's saved address and reuses it.
+- A tool result's payload is in the MCP result's `structuredContent`, shaped
+  like `{success, data, message}`.
 
 This client is intentionally minimal: it does NOT place real orders. Only
 read-only / discovery-style tools are called. Checkout is always simulated
-in this app (see routers/cart.py).
+in this app (see main.py's /api/cart).
 """
 
 import os
@@ -20,17 +35,19 @@ import swiggy_token_store
 
 SWIGGY_BASE = "https://mcp.swiggy.com"
 SWIGGY_FOOD_MCP_URL = os.environ.get("SWIGGY_FOOD_MCP_URL", f"{SWIGGY_BASE}/food")
-MCP_TIMEOUT_SECONDS = 4.0
+MCP_TIMEOUT_SECONDS = 6.0
 
-# Token resolution order: an env-set token (e.g. on Render, pasted manually)
-# wins first; otherwise fall back to the locally saved file from
-# swiggy_oauth_login.py, which can be auto-refreshed. Kept in a mutable dict
-# so a refresh can update the in-memory copy without a module reload.
+# Token resolution order: an env-set token (e.g. on Vercel/Render, pasted
+# manually) wins first; otherwise fall back to the locally saved file from
+# swiggy_oauth_login.py. Kept in a mutable dict so a refresh can update the
+# in-memory copy without a module reload. `address_id` is cached here too
+# once resolved, so we don't call get_addresses on every single request.
 _state = {
     "access_token": os.environ.get("SWIGGY_MCP_TOKEN"),
     "refresh_token": None,
     "client_id": None,
     "from_env": bool(os.environ.get("SWIGGY_MCP_TOKEN")),
+    "address_id": None,
 }
 if not _state["access_token"]:
     saved = swiggy_token_store.load()
@@ -42,50 +59,15 @@ class SwiggyMCPUnavailable(Exception):
     pass
 
 
-# MCP requires an `initialize` handshake (protocol version + client/capabilities)
-# before any `tools/call` is accepted. Without it the server rejects tool
-# calls outright, which this client previously mistook for "unavailable" and
-# silently fell back to mock data on every request, even with a valid token.
-_initialized = False
-
-
-async def _ensure_initialized(client: httpx.AsyncClient) -> None:
-    global _initialized
-    if _initialized:
-        return
-    resp = await client.post(
-        SWIGGY_FOOD_MCP_URL,
-        json={
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "mess-gap", "version": "1.0.0"},
-            },
-        },
-        headers=_mcp_headers(),
-    )
-    resp.raise_for_status()
-    session_id = resp.headers.get("Mcp-Session-Id")
-    if session_id:
-        _state["session_id"] = session_id
-    _initialized = True
-
-
 def _mcp_headers() -> dict:
-    # Streamable-HTTP MCP transport requires Accept to list BOTH media types,
-    # or the server returns 406 Not Acceptable (the bug this client used to
-    # hit on every single call, before any auth/tool logic even ran).
-    headers = {
+    # Streamable-HTTP style MCP transport over plain POST still requires
+    # Accept to list both media types or some gateways answer 406, even
+    # when no SSE stream is ever actually sent back.
+    return {
         "Authorization": f"Bearer {_state['access_token']}",
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
     }
-    if _state.get("session_id"):
-        headers["Mcp-Session-Id"] = _state["session_id"]
-    return headers
 
 
 async def _refresh_token() -> bool:
@@ -111,7 +93,6 @@ async def _refresh_token() -> bool:
         return False
 
     _state["access_token"] = tokens["access_token"]
-    # Refresh tokens rotate on each use — always persist the new one.
     _state["refresh_token"] = tokens.get("refresh_token", _state["refresh_token"])
     if not _state["from_env"]:
         swiggy_token_store.save(
@@ -131,7 +112,6 @@ def _is_auth_error(status_code: int, data: dict | None) -> bool:
 
 
 async def _post_tool_call(tool_name: str, arguments: dict) -> httpx.Response:
-    headers = _mcp_headers()
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -139,19 +119,14 @@ async def _post_tool_call(tool_name: str, arguments: dict) -> httpx.Response:
         "params": {"name": tool_name, "arguments": arguments},
     }
     async with httpx.AsyncClient(timeout=MCP_TIMEOUT_SECONDS) as client:
-        await _ensure_initialized(client)
-        return await client.post(SWIGGY_FOOD_MCP_URL, json=payload, headers=headers)
+        return await client.post(SWIGGY_FOOD_MCP_URL, json=payload, headers=_mcp_headers())
 
 
 async def _call_tool(tool_name: str, arguments: dict) -> dict:
-    """Calls one MCP tool over JSON-RPC-ish HTTP. Swiggy's exact transport
-    may differ slightly by server version — check the docs link above if
-    this stops matching their current API, and adjust the request shape.
-
-    On a 401 or JSON-RPC error -32001 (Swiggy's documented auth-failure
-    signals), tries one token refresh and retries the call once before
-    giving up. Raises SwiggyMCPUnavailable on any failure so callers can
-    fall back to mock data."""
+    """Calls one MCP tool over JSON-RPC. Raises SwiggyMCPUnavailable (with
+    the real underlying error message) on any failure, so callers can fall
+    back to mock data — and so /api/swiggy-status can show *why*, instead
+    of a silent fallback hiding the real problem."""
     if not _state["access_token"]:
         raise SwiggyMCPUnavailable("no Swiggy token configured (env var or local login)")
 
@@ -168,53 +143,109 @@ async def _call_tool(tool_name: str, arguments: dict) -> dict:
                 resp = await _post_tool_call(tool_name, arguments)
                 data = resp.json()
             else:
-                resp.raise_for_status()
+                raise SwiggyMCPUnavailable(
+                    f"HTTP {resp.status_code} from {tool_name}: {resp.text[:300]}"
+                )
 
         if data is None:
             data = resp.json()
         if "error" in data:
-            raise SwiggyMCPUnavailable(data["error"])
-        return data.get("result", {})
+            raise SwiggyMCPUnavailable(f"JSON-RPC error from {tool_name}: {data['error']}")
+
+        result = data.get("result", {})
+        # MCP tool results carry the real payload in structuredContent as
+        # {success, data, message}; fall back to parsing content[0].text if a
+        # server omits structuredContent.
+        structured = result.get("structuredContent")
+        if structured is None:
+            content = result.get("content") or []
+            if content and isinstance(content[0], dict) and "text" in content[0]:
+                import json
+                structured = json.loads(content[0]["text"])
+        if structured is None:
+            raise SwiggyMCPUnavailable(f"no structuredContent/content in {tool_name} result: {result}")
+        if structured.get("success") is False:
+            raise SwiggyMCPUnavailable(f"{tool_name} returned success=false: {structured.get('message')}")
+        return structured.get("data") or {}
     except (httpx.HTTPError, ValueError) as exc:
-        raise SwiggyMCPUnavailable(str(exc)) from exc
+        raise SwiggyMCPUnavailable(f"{tool_name}: {exc}") from exc
 
 
-async def search_restaurants(query: str, lat: float | None = None, lng: float | None = None) -> list[dict]:
-    """Returns a list of {name, id, cuisines, rating} or raises SwiggyMCPUnavailable."""
-    result = await _call_tool(
-        "search_restaurants",
-        {"query": query, **({"lat": lat, "lng": lng} if lat and lng else {})},
-    )
-    return result.get("restaurants", [])
+async def get_addresses() -> list[dict]:
+    """Returns the authenticated user's saved Swiggy addresses."""
+    data = await _call_tool("get_addresses", {})
+    # Response shape per docs isn't pinned down further than {success,data};
+    # handle both a bare list and a {"addresses": [...]} wrapper.
+    if isinstance(data, list):
+        return data
+    return data.get("addresses", [])
 
 
-async def get_menu(restaurant_id: str) -> list[dict]:
-    """Returns menu items as {id, name, price, description} or raises SwiggyMCPUnavailable."""
-    result = await _call_tool("get_menu", {"restaurant_id": restaurant_id})
-    return result.get("items", [])
+async def _resolve_address_id() -> str | None:
+    if _state.get("address_id"):
+        return _state["address_id"]
+    addresses = await get_addresses()
+    if not addresses:
+        return None
+    first = addresses[0]
+    addr_id = first.get("id") or first.get("addressId")
+    _state["address_id"] = addr_id
+    return addr_id
+
+
+async def search_menu(query: str, address_id: str | None = None) -> list[dict]:
+    """Real Swiggy tool: searches dishes/menu items by name, scoped to a
+    location. Returns the raw list from `data` (shape may be `items`,
+    `dishes`, or a bare list depending on server version — this function
+    normalizes to a list but does NOT reshape individual items; callers
+    handle that defensively since the exact field names aren't documented
+    beyond the {success,data,message} envelope)."""
+    args = {"query": query}
+    if address_id:
+        args["addressId"] = address_id
+    data = await _call_tool("search_menu", args)
+    if isinstance(data, list):
+        return data
+    for key in ("items", "dishes", "results", "menuItems"):
+        if key in data:
+            return data[key]
+    return []
+
+
+def _first(d: dict, *keys, default=None):
+    for k in keys:
+        if k in d and d[k] not in (None, ""):
+            return d[k]
+    return default
 
 
 async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
-    """Best-effort: search for restaurants matching this meal type and pull
-    a few real menu items, reshaped to this app's {id, name, restaurant,
-    price, health} shape (health is estimated — Swiggy's API doesn't return
-    a health score, so this app assigns one heuristically from the dish name).
+    """Best-effort: resolves the user's saved address, searches real menu
+    items for this meal type, and reshapes them to this app's
+    {id, name, restaurant, price, health} shape. Field names are read
+    defensively since Swiggy's exact response schema for search_menu isn't
+    published beyond {success, data, message} — if this keeps returning
+    None, check /api/swiggy-status's raw sample to see the real field names
+    and adjust `_first(...)`'s candidate keys below.
     Returns None on any failure, so the caller uses mock data instead."""
     try:
-        restaurants = await search_restaurants(meal_type.lower())
-        if not restaurants:
-            return None
+        address_id = await _resolve_address_id()
+        raw_items = await search_menu(meal_type.lower(), address_id)
         items = []
-        for r in restaurants[:2]:
-            menu = await get_menu(r["id"])
-            for item in menu[:2]:
-                items.append({
-                    "id": item.get("id", f"{r['id']}-{item.get('name', '')}"),
-                    "name": item.get("name", "Menu item"),
-                    "restaurant": r.get("name", "Restaurant"),
-                    "price": item.get("price", 0),
-                    "health": _estimate_health(item.get("name", "")),
-                })
+        for item in raw_items[:6]:
+            if not isinstance(item, dict):
+                continue
+            name = _first(item, "name", "dishName", "itemName", default="Menu item")
+            price = _first(item, "price", "finalPrice", "itemPrice", default=0)
+            restaurant = _first(item, "restaurant", "restaurantName", "outletName", default="Restaurant")
+            item_id = _first(item, "id", "itemId", "dishId", default=f"{restaurant}-{name}")
+            items.append({
+                "id": item_id,
+                "name": name,
+                "restaurant": restaurant,
+                "price": price,
+                "health": _estimate_health(name),
+            })
         return items or None
     except SwiggyMCPUnavailable:
         return None
@@ -223,7 +254,7 @@ async def try_live_menu_for_slot(meal_type: str) -> list[dict] | None:
 def _estimate_health(dish_name: str) -> int:
     """Rough keyword heuristic — Swiggy's API has no nutrition score, so this
     is a placeholder. Replace with a real nutrition API if you extend this."""
-    name = dish_name.lower()
+    name = (dish_name or "").lower()
     if any(w in name for w in ["salad", "oats", "bowl", "curd", "sprout", "grilled"]):
         return 5
     if any(w in name for w in ["roti", "dal", "veg", "thali"]):
