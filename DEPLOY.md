@@ -1,5 +1,24 @@
 # Deploying Mess Gap
 
+## Option A: Vercel (one project, one URL)
+
+`vercel.json` builds the React app as static files and `api/index.py` runs the
+FastAPI backend as a serverless function. Frontend and backend ship together.
+
+1. Push the repo to GitHub (repo root = the folder containing `frontend/`,
+   `backend/`, `api/`, `vercel.json`).
+2. vercel.com → Add New → Project → import the repo. Leave Root Directory as
+   the repo root; Framework Preset: Other. No build settings to change.
+3. Environment Variables: `GROQ_API_KEY` (chat), optionally `SWIGGY_MCP_TOKEN`.
+4. Deploy. Check `https://<app>.vercel.app/api/health`, then open the site.
+
+Caveats: carts are in-memory and don't persist between serverless calls (the
+checkout confirmation still works); the filesystem is read-only, so use the
+`SWIGGY_MCP_TOKEN` env var rather than `.swiggy_token.json`; long chat/MCP
+calls can hit function time limits.
+
+## Option B: Render (one service, FastAPI serves everything)
+
 One service: FastAPI serves the API (`/api/*`) and the built React app (`/`).
 
 ## 1. Push to GitHub
