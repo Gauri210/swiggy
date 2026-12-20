@@ -246,6 +246,22 @@ export default function App() {
               loading={planLoading}
             />
           )}
+          {step === "plan" && !plan && (
+            <div className="flex flex-col items-center gap-3 py-8 text-center">
+              <p className="text-sm text-neutral-500">
+                {planLoading ? "Building your weekly plan…" : "No plan built yet."}
+              </p>
+              {!planLoading && (
+                <button
+                  type="button"
+                  onClick={() => makePlan()}
+                  className="bg-swiggy-orange text-white text-sm font-semibold px-4 py-2 rounded-xl hover:bg-swiggy-orange-dark"
+                >
+                  Build my plan
+                </button>
+              )}
+            </div>
+          )}
           {step === "plan" && plan && (
             <Plan
               plan={plan}

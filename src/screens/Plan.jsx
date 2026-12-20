@@ -16,27 +16,21 @@ const MODE_OPTIONS = [
 
 function DietBadge({ item }) {
   if (item.jain_likely) {
-    const hasPinned = plan.slots.some((s) => s.pinned);
-
-  return (
+    return (
       <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
         Veg · Likely Jain
       </span>
     );
   }
   if (item.is_veg === true) {
-    const hasPinned = plan.slots.some((s) => s.pinned);
-
-  return (
+    return (
       <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-green-50 text-green-700 border border-green-200">
         Veg
       </span>
     );
   }
   if (item.is_veg === false) {
-    const hasPinned = plan.slots.some((s) => s.pinned);
-
-  return (
+    return (
       <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200">
         Non-veg
       </span>
@@ -107,9 +101,7 @@ export default function Plan({
     .map((slot, index) => ({ slot, index }))
     .filter(({ slot }) => {
       if (!cleanPlanQuery) return true;
-      const hasPinned = plan.slots.some((s) => s.pinned);
-
-  return (
+      return (
         slot.item.name.toLowerCase().includes(cleanPlanQuery) ||
         slot.item.restaurant.toLowerCase().includes(cleanPlanQuery) ||
         slot.day.toLowerCase().includes(cleanPlanQuery) ||
@@ -239,9 +231,7 @@ export default function Plan({
             const cacheKey = `${slot.meal}::${diet}::${swapQuery.trim().toLowerCase()}`;
             const options = altOptions[cacheKey] || [];
             const source = altSource[cacheKey];
-            const hasPinned = plan.slots.some((s) => s.pinned);
-
-  return (
+            return (
               <div key={`${slot.day}-${slot.meal}`} className="border border-neutral-200 rounded-xl p-3 flex flex-col gap-2">
                 <div className="flex justify-between items-start gap-2">
                   <div className="min-w-0">
