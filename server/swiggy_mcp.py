@@ -37,6 +37,13 @@ SWIGGY_BASE = "https://mcp.swiggy.com"
 SWIGGY_FOOD_MCP_URL = os.environ.get("SWIGGY_FOOD_MCP_URL", f"{SWIGGY_BASE}/food")
 MCP_TIMEOUT_SECONDS = 6.0
 
+# Fallback location for search_menu when the Swiggy account has no saved
+# address (get_addresses returns empty). Defaults to Vile Parle West / Juhu,
+# Mumbai (NMIMS MPSTME area) — override with SWIGGY_DEFAULT_LAT/LNG env vars
+# for a different campus/hostel.
+DEFAULT_LAT = float(os.environ.get("SWIGGY_DEFAULT_LAT", "19.1003"))
+DEFAULT_LNG = float(os.environ.get("SWIGGY_DEFAULT_LNG", "72.8356"))
+
 # Token resolution order: an env-set token (e.g. on Vercel/Render, pasted
 # manually) wins first; otherwise fall back to the locally saved file from
 # swiggy_oauth_login.py. Kept in a mutable dict so a refresh can update the
@@ -195,14 +202,19 @@ async def _resolve_address_id() -> str | None:
 
 async def search_menu(query: str, address_id: str | None = None) -> list[dict]:
     """Real Swiggy tool: searches dishes/menu items by name, scoped to a
-    location. Returns the raw list from `data` (shape may be `items`,
-    `dishes`, or a bare list depending on server version — this function
-    normalizes to a list but does NOT reshape individual items; callers
-    handle that defensively since the exact field names aren't documented
-    beyond the {success,data,message} envelope)."""
+    location. Falls back to DEFAULT_LAT/DEFAULT_LNG when no address_id is
+    given (e.g. the account has no saved address) — search_menu requires
+    either an addressId or lat+lng. Returns the raw list from `data` (shape
+    may be `items`, `dishes`, or a bare list depending on server version —
+    this function normalizes to a list but does NOT reshape individual
+    items; callers handle that defensively since the exact field names
+    aren't documented beyond the {success,data,message} envelope)."""
     args = {"query": query}
     if address_id:
         args["addressId"] = address_id
+    else:
+        args["latitude"] = DEFAULT_LAT
+        args["longitude"] = DEFAULT_LNG
     data = await _call_tool("search_menu", args)
     if isinstance(data, list):
         return data
