@@ -33,7 +33,7 @@ from pydantic import BaseModel
 
 from data import MOCK_MENU, MEALS, DAYS, PICKUP_POINTS, DELIVERY_FEE_ALONE, DELIVERY_FEE_BATCHED, CARTS, SURVEY_STATS
 from planner import build_plan
-from swiggy_mcp import try_live_menu_for_slot, search_menu, get_addresses, SwiggyMCPUnavailable
+from swiggy_mcp import try_live_menu_for_slot, search_menu, get_addresses, SwiggyMCPUnavailable, _call_tool, DEFAULT_LAT, DEFAULT_LNG
 from chat import chat_reply, ChatUnavailable
 
 app = FastAPI(title="Mess Gap API", version="1.0.0")
@@ -69,12 +69,25 @@ async def swiggy_status():
         return {"token_set": True, "live": False, "step": "get_addresses", "detail": str(exc)}
     try:
         address_id = (addresses[0].get("id") or addresses[0].get("addressId")) if addresses else None
-        items = await search_menu("biryani", address_id)
+        args = {"query": "biryani"}
+        if address_id:
+            args["addressId"] = address_id
+        else:
+            args["latitude"] = DEFAULT_LAT
+            args["longitude"] = DEFAULT_LNG
+        # Bypass search_menu's list-normalization entirely here so we see
+        # Swiggy's true, unmodified `data` object — if normalization is
+        # wrong, this is where we'd see it (e.g. a different key name, or
+        # data nested one level deeper than expected).
+        raw_data = await _call_tool("search_menu", args)
         return {
             "token_set": True,
             "live": True,
             "address_count": len(addresses),
-            "raw_sample": items[:2],  # exact Swiggy field names, unmodified
+            "args_sent": args,
+            "raw_data_type": type(raw_data).__name__,
+            "raw_data_keys": list(raw_data.keys()) if isinstance(raw_data, dict) else None,
+            "raw_data": raw_data,
         }
     except SwiggyMCPUnavailable as exc:
         return {"token_set": True, "live": False, "step": "search_menu", "address_count": len(addresses), "detail": str(exc)}
