@@ -91,7 +91,7 @@ export default function Setup({
         disabled={skipCount === 0 || loading}
         className="bg-swiggy-orange text-white font-semibold rounded-xl py-3 disabled:opacity-40 hover:bg-swiggy-orange-dark transition"
       >
-        {loading ? "Building your plan…" : "Make my plan"}
+        {loading ? "Building your plan…" : "Explore dishes"}
       </button>
     </div>
   );

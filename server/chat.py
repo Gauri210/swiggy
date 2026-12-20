@@ -298,7 +298,7 @@ class ChatUnavailable(Exception):
     pass
 
 
-async def chat_reply(messages: list[dict]) -> dict:
+async def chat_reply(messages: list[dict], plan_context: dict | None = None) -> dict:
     """messages: [{"role": "user"|"assistant", "content": str}, ...] (no system
     message — added here). Returns {"reply": str, "used_tools": [str, ...]}.
     Raises ChatUnavailable if GROQ_API_KEY isn't set or the API call fails,
@@ -306,7 +306,12 @@ async def chat_reply(messages: list[dict]) -> dict:
     if not _client:
         raise ChatUnavailable("GROQ_API_KEY is not configured on this server")
 
-    chat_messages = [{"role": "system", "content": SYSTEM_PROMPT}, *messages]
+    system_content = SYSTEM_PROMPT
+    if plan_context:
+        compact = json.dumps(plan_context, ensure_ascii=False)[:1200]
+        system_content += f"\nActive student plan context: {compact}\n"
+
+    chat_messages = [{"role": "system", "content": system_content}, *messages]
     used_tools: list[str] = []
 
     try:

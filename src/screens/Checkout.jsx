@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 export default function Checkout({
   plan,
   pickupId,
@@ -8,11 +10,31 @@ export default function Checkout({
   onBack,
   onConfirm,
 }) {
+  const [copied, setCopied] = useState(false);
   const n = plan.slots.length;
   const foodTotal = plan.total;
   const alone = n * deliveryAlone;
   const batched = n * deliveryBatched;
   const savings = alone - batched;
+  const monthlySavings = savings * 4;
+  const avgMealPrice = n ? Math.round(foodTotal / n) : 0;
+  const extraMeals = avgMealPrice > 0 ? Math.floor(monthlySavings / avgMealPrice) : 0;
+  const selectedPickup = pickupPoints.find((p) => p.id === pickupId);
+
+  async function copyWhatsApp() {
+    const pickupName = selectedPickup?.name || "hostel pickup point";
+    const msg =
+      `Hey! Anyone skipping mess meals this week? Batching ${n} Swiggy orders to ${pickupName} ` +
+      `drops delivery from ₹${deliveryAlone} to ₹${deliveryBatched}/meal (saves ₹${savings}/week). ` +
+      `Reply with your dish to join!`;
+    try {
+      await navigator.clipboard.writeText(msg);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -58,6 +80,20 @@ export default function Checkout({
           <Row label="You save on delivery" value={`₹${savings}`} highlight />
         </tbody>
       </table>
+
+      <div className="bg-green-50 border border-green-200 rounded-xl px-3 py-2.5 flex flex-col gap-1">
+        <div className="text-xs font-semibold text-good">
+          Projected monthly savings: ₹{monthlySavings.toLocaleString("en-IN")}
+          {extraMeals > 0 ? ` (≈ ${extraMeals} extra meal${extraMeals === 1 ? "" : "s"})` : ""}
+        </div>
+        <button
+          type="button"
+          onClick={copyWhatsApp}
+          className="text-xs font-semibold text-swiggy-orange self-start hover:underline"
+        >
+          {copied ? "Copied WhatsApp invite!" : "Copy WhatsApp group-order message"}
+        </button>
+      </div>
 
       <p className="text-xs bg-amber-50 text-warn rounded-lg px-3 py-2">
         Simulated: batching assumes at least 3 students share each pickup. Real pickup logistics

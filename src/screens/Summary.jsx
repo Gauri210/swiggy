@@ -2,6 +2,9 @@ export default function Summary({ plan, cartResult, weeklyBudget, onEdit, onRest
   const mine = cartResult.food_total + cartResult.delivery_batched;
   const pct = weeklyBudget ? Math.round((mine / weeklyBudget) * 100) : 0;
   const barPct = Math.min(100, pct);
+  const monthlySavings = cartResult.savings * 4;
+  const avgMealPrice = cartResult.meals ? Math.round(cartResult.food_total / cartResult.meals) : 0;
+  const extraMeals = avgMealPrice > 0 ? Math.floor(monthlySavings / avgMealPrice) : 0;
 
   return (
     <div className="flex flex-col gap-4">
@@ -30,6 +33,10 @@ export default function Summary({ plan, cartResult, weeklyBudget, onEdit, onRest
         Food plus batched delivery: ₹{mine} of ₹{weeklyBudget} this week. Pickup:{" "}
         {cartResult.pickup_point.name}.
       </p>
+      <div className="bg-green-50 border border-green-200 rounded-xl px-3 py-2 text-xs text-good font-semibold">
+        At this pace, batching saves ~₹{monthlySavings.toLocaleString("en-IN")}/month
+        {extraMeals > 0 ? ` — enough for ${extraMeals} extra meal${extraMeals === 1 ? "" : "s"}.` : "."}
+      </div>
 
       <p className="text-xs bg-amber-50 text-warn rounded-lg px-3 py-2">
         All figures are simulated for this prototype. Replace with your real survey numbers

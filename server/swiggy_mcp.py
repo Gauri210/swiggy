@@ -70,6 +70,8 @@ if not _state["access_token"]:
 # dropping back to mock placeholder data.
 MENU_CACHE_TTL_SECONDS = 300.0
 _menu_cache: dict[str, tuple[float, list[dict]]] = {}
+_restaurant_cache: dict[str, tuple[float, list[dict]]] = {}
+_restaurant_menu_cache: dict[str, tuple[float, list[dict]]] = {}
 
 # The hackathon test account has zero saved Swiggy addresses, so calling
 # get_addresses on every cold start wastes a rate-limit slot before falling
@@ -283,6 +285,161 @@ async def search_menu(query: str, address_id: str | None = None) -> list[dict]:
         if key in data:
             return data[key]
     return []
+
+
+async def search_restaurants(query: str = "", limit: int = 20) -> list[dict] | None:
+    """Real Swiggy Food MCP tool: `search_restaurants`.
+    Searches nearby restaurants by keyword/cuisine/name (or broad candidate
+    pool when `query` is empty). Cached in memory to avoid 429s."""
+    global last_error
+    clean_query = (query or "").strip()
+    cache_key = clean_query.lower() or "__all_restaurants__"
+    cached = _restaurant_cache.get(cache_key)
+    now = time.monotonic()
+    if cached and (now - cached[0]) < MENU_CACHE_TTL_SECONDS:
+        last_error = None
+        return cached[1][:limit]
+
+    try:
+        address_id = await _resolve_address_id()
+        args: dict = {}
+        if clean_query:
+            args["query"] = clean_query
+        if address_id:
+            args["addressId"] = address_id
+        else:
+            args["latitude"] = DEFAULT_LAT
+            args["longitude"] = DEFAULT_LNG
+
+        data = await _call_tool("search_restaurants", args)
+        raw_list = (
+            data if isinstance(data, list)
+            else _first(data, "restaurants", "results", "items", default=[])
+        )
+        if not isinstance(raw_list, list):
+            raw_list = []
+
+        normalized = [_normalize_restaurant(r) for r in raw_list if isinstance(r, dict)]
+        # Prefer OPEN restaurants first when availabilityStatus is present
+        normalized.sort(key=lambda r: (0 if r.get("is_open", True) else 1, -(r.get("rating") or 0)))
+        if normalized:
+            _restaurant_cache[cache_key] = (now, normalized)
+            last_error = None
+            return normalized[:limit]
+        last_error = f"no restaurants returned for '{clean_query}'" if clean_query else "no restaurants returned"
+        return cached[1][:limit] if cached else None
+    except SwiggyMCPUnavailable as exc:
+        last_error = str(exc)
+        if cached:
+            return cached[1][:limit]
+        return None
+
+
+def _normalize_restaurant(r: dict) -> dict:
+    rest_id = _first(r, "id", "restaurantId", "restaurant_id", default="")
+    name = _first(r, "name", "title", "restaurantName", "restaurant_name", default="Restaurant")
+    area = _first(r, "area", "areaName", "restaurant_area", "locality")
+    rating = _first(r, "rating", "avgRating", "restaurant_rating")
+    try:
+        rating_val = float(rating) if rating is not None else None
+    except (TypeError, ValueError):
+        rating_val = None
+    cuisines = _first(r, "cuisines", "cuisine", default=[])
+    if isinstance(cuisines, str):
+        cuisines = [c.strip() for c in cuisines.split(",") if c.strip()]
+    distance = _first(r, "distanceKm", "distance_km", "distance")
+    delivery_time = _first(r, "deliveryTimeRange", "deliveryTime", "slaString", "delivery_time")
+    status = _first(r, "availabilityStatus", "status", default="OPEN")
+    is_open = str(status).upper() != "CLOSED"
+
+    return {
+        "id": str(rest_id or name),
+        "name": name,
+        "area": area,
+        "rating": rating_val,
+        "cuisines": cuisines if isinstance(cuisines, list) else [],
+        "distance_km": distance,
+        "delivery_time": delivery_time,
+        "availability_status": status,
+        "is_open": is_open,
+    }
+
+
+async def get_restaurant_menu(
+    restaurant_id: str,
+    restaurant_name: str = "Restaurant",
+    limit: int = 40,
+) -> list[dict] | None:
+    """Real Swiggy Food MCP tool: `get_restaurant_menu`.
+    Fetches a restaurant's menu (categories -> items/subcategories) and
+    flattens it into this app's normalized dish shape."""
+    global last_error
+    cache_key = str(restaurant_id)
+    cached = _restaurant_menu_cache.get(cache_key)
+    now = time.monotonic()
+    if cached and (now - cached[0]) < MENU_CACHE_TTL_SECONDS:
+        last_error = None
+        return cached[1][:limit]
+
+    try:
+        address_id = await _resolve_address_id()
+        args: dict = {"restaurantId": restaurant_id}
+        if address_id:
+            args["addressId"] = address_id
+        else:
+            args["latitude"] = DEFAULT_LAT
+            args["longitude"] = DEFAULT_LNG
+
+        data = await _call_tool("get_restaurant_menu", args)
+        items = _flatten_restaurant_menu(data, restaurant_name)
+        if items:
+            _restaurant_menu_cache[cache_key] = (now, items)
+            last_error = None
+            return items[:limit]
+        last_error = f"no menu items returned for restaurant '{restaurant_id}'"
+        return cached[1][:limit] if cached else None
+    except SwiggyMCPUnavailable as exc:
+        last_error = str(exc)
+        if cached:
+            return cached[1][:limit]
+        return None
+
+
+def _flatten_restaurant_menu(data: dict, restaurant_name: str) -> list[dict]:
+    if not isinstance(data, dict):
+        return []
+    rest_name = _first(data, "restaurantName", "restaurant_name", "name", default=restaurant_name)
+    out: list[dict] = []
+    categories = data.get("categories")
+    if isinstance(categories, list):
+        for cat in categories:
+            if not isinstance(cat, dict):
+                continue
+            cat_name = _first(cat, "name", "title", "categoryName", default="Menu")
+            cat_items = cat.get("items") or []
+            for item in cat_items:
+                if isinstance(item, dict):
+                    norm = _normalize_live_item({**item, "restaurant_name": item.get("restaurant_name") or rest_name})
+                    norm["category"] = cat_name
+                    if "inStock" in item:
+                        norm["in_stock"] = bool(item["inStock"])
+                    out.append(norm)
+            for sub in cat.get("subcategories") or []:
+                if not isinstance(sub, dict):
+                    continue
+                sub_name = _first(sub, "name", "title", default=cat_name)
+                for item in sub.get("items") or []:
+                    if isinstance(item, dict):
+                        norm = _normalize_live_item({**item, "restaurant_name": item.get("restaurant_name") or rest_name})
+                        norm["category"] = sub_name
+                        if "inStock" in item:
+                            norm["in_stock"] = bool(item["inStock"])
+                        out.append(norm)
+    elif isinstance(data.get("items"), list):
+        for item in data["items"]:
+            if isinstance(item, dict):
+                out.append(_normalize_live_item({**item, "restaurant_name": item.get("restaurant_name") or rest_name}))
+    return out
 
 
 def _first(d: dict, *keys, default=None):

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import Setup from "./screens/Setup";
+import Discover from "./screens/Discover";
 import Plan from "./screens/Plan";
 import Checkout from "./screens/Checkout";
 import Summary from "./screens/Summary";
@@ -8,6 +9,7 @@ import Chat from "./screens/Chat";
 
 const STEPS = [
   { id: "setup", label: "Setup" },
+  { id: "explore", label: "Explore" },
   { id: "plan", label: "Plan" },
   { id: "checkout", label: "Checkout" },
   { id: "summary", label: "Summary" },
@@ -32,6 +34,8 @@ export default function App() {
   const [plan, setPlan] = useState(null);
   const [planLoading, setPlanLoading] = useState(false);
   const [diet, setDiet] = useState("all");
+  const [mode, setMode] = useState("healthiest");
+  const [pinnedItems, setPinnedItems] = useState([]);
   const [pickupId, setPickupId] = useState("gate");
   const [cartResult, setCartResult] = useState(null);
 
@@ -50,13 +54,22 @@ export default function App() {
       });
   }
 
-  async function makePlan(dietOverride) {
-    const activeDiet = typeof dietOverride === "string" ? dietOverride : diet;
+  async function makePlan(overrides = {}) {
+    const activeDiet = overrides.diet ?? diet;
+    const activeMode = overrides.mode ?? mode;
+    const activePinnedSlots = overrides.pinnedSlots ?? buildPinnedSlots(pinnedItems);
     setPlanLoading(true);
     try {
       // Real Swiggy restaurant/menu data, not the mock fallback — the backend
       // still falls back to mock automatically if Swiggy MCP is unreachable.
-      const result = await api.recommend(weeklyBudget, skippedSlots(), true, activeDiet);
+      const result = await api.recommend(
+        weeklyBudget,
+        skippedSlots(),
+        true,
+        activeDiet,
+        activeMode,
+        activePinnedSlots
+      );
       setPlan(result);
       setStep("plan");
     } catch (e) {
@@ -67,9 +80,51 @@ export default function App() {
     }
   }
 
+  function buildPinnedSlots(items) {
+    const slots = skippedSlots();
+    return items
+      .slice(0, slots.length)
+      .map((item, idx) => ({ day: slots[idx].day, meal: slots[idx].meal, item }));
+  }
+
   async function handleDietChange(nextDiet) {
     setDiet(nextDiet);
-    await makePlan(nextDiet);
+    const currentPinned = plan
+      ? plan.slots.filter((s) => s.pinned).map(({ day, meal, item }) => ({ day, meal, item }))
+      : buildPinnedSlots(pinnedItems);
+    await makePlan({ diet: nextDiet, pinnedSlots: currentPinned });
+  }
+
+  async function handleModeChange(nextMode) {
+    setMode(nextMode);
+    const currentPinned = plan
+      ? plan.slots.filter((s) => s.pinned).map(({ day, meal, item }) => ({ day, meal, item }))
+      : buildPinnedSlots(pinnedItems);
+    await makePlan({ mode: nextMode, pinnedSlots: currentPinned });
+  }
+
+  function togglePinItem(item) {
+    setPinnedItems((prev) => {
+      const exists = prev.some((p) => p.id === item.id);
+      if (exists) return prev.filter((p) => p.id !== item.id);
+      return [...prev, item];
+    });
+  }
+
+  function togglePinSlot(index) {
+    if (!plan) return;
+    setPlan({
+      ...plan,
+      slots: plan.slots.map((s, i) => (i === index ? { ...s, pinned: !s.pinned } : s)),
+    });
+  }
+
+  async function reoptimizeUnlocked() {
+    if (!plan) return;
+    const pinned = plan.slots
+      .filter((s) => s.pinned)
+      .map(({ day, meal, item }) => ({ day, meal, item }));
+    await makePlan({ pinnedSlots: pinned });
   }
 
   async function swapSlot(index, newItem) {
@@ -89,10 +144,33 @@ export default function App() {
     setMonthlyBudget(2400);
     setSkipped(defaultSkipped());
     setPlan(null);
+    setDiet("all");
+    setMode("healthiest");
+    setPinnedItems([]);
     setPickupId("gate");
     setCartResult(null);
     setStep("setup");
   }
+
+  const planContext = plan
+    ? {
+        weekly_budget: weeklyBudget,
+        total: Math.round(plan.total),
+        avg_health: Number(plan.avg_health.toFixed ? plan.avg_health.toFixed(1) : plan.avg_health),
+        diet,
+        mode,
+        source: plan.source,
+        meals: plan.slots.map((s) => ({
+          day: s.day,
+          meal: s.meal,
+          name: s.item.name,
+          restaurant: s.item.restaurant,
+          price: s.item.price,
+          health: s.item.health,
+          pinned: !!s.pinned,
+        })),
+      }
+    : { weekly_budget: weeklyBudget, diet, mode, skipped_count: skippedSlots().length };
 
   return (
     <div className="min-h-screen bg-[#F8F4EF] flex justify-center px-4 py-5">
@@ -107,14 +185,17 @@ export default function App() {
             </span>
           </div>
 
-          <nav className="grid grid-cols-5 gap-1.5">
+          <nav className="grid grid-cols-6 gap-1">
             {STEPS.map((s) => (
               <button
                 key={s.id}
-                onClick={() =>
-                  s.id !== "setup" && s.id !== "chat" ? skippedSlots().length && setStep(s.id) : setStep(s.id)
-                }
-                className={`text-xs py-1.5 rounded-lg border font-medium transition ${
+                onClick={() => {
+                  if (s.id === "setup" || s.id === "chat") return setStep(s.id);
+                  if (s.id === "explore") return skippedSlots().length && setStep("explore");
+                  if (skippedSlots().length && plan) return setStep(s.id);
+                  if (skippedSlots().length && s.id === "plan") return makePlan();
+                }}
+                className={`text-[11px] py-1.5 rounded-lg border font-medium transition ${
                   step === s.id
                     ? "bg-swiggy-orange text-white border-swiggy-orange"
                     : "bg-white text-neutral-500 border-neutral-200"
@@ -143,10 +224,26 @@ export default function App() {
               weeklyBudget={weeklyBudget}
               skipped={skipped}
               setSkipped={setSkipped}
-              onContinue={makePlan}
+              onContinue={() => setStep("explore")}
               loading={planLoading}
               days={meta?.days || DAYS}
               meals={meta?.meals || ["Breakfast", "Lunch", "Snacks", "Dinner"]}
+            />
+          )}
+          {step === "explore" && (
+            <Discover
+              weeklyBudget={weeklyBudget}
+              skipCount={skippedSlots().length}
+              meals={meta?.meals || ["Breakfast", "Lunch", "Snacks", "Dinner"]}
+              diet={diet}
+              setDiet={setDiet}
+              mode={mode}
+              setMode={setMode}
+              pinnedItems={pinnedItems}
+              onTogglePin={togglePinItem}
+              onBack={() => setStep("setup")}
+              onBuildPlan={() => makePlan()}
+              loading={planLoading}
             />
           )}
           {step === "plan" && plan && (
@@ -154,8 +251,12 @@ export default function App() {
               plan={plan}
               diet={diet}
               onDietChange={handleDietChange}
+              mode={mode}
+              onModeChange={handleModeChange}
+              onTogglePin={togglePinSlot}
+              onReoptimize={reoptimizeUnlocked}
               planLoading={planLoading}
-              onBack={() => setStep("setup")}
+              onBack={() => setStep("explore")}
               onContinue={() => setStep("checkout")}
               onSwap={swapSlot}
               weeklyBudget={weeklyBudget}
@@ -182,7 +283,7 @@ export default function App() {
               onRestart={restart}
             />
           )}
-          {step === "chat" && <Chat />}
+          {step === "chat" && <Chat planContext={planContext} />}
         </main>
 
         <p className="text-center text-[11px] text-neutral-400 px-2">

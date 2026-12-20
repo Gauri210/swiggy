@@ -24,7 +24,27 @@ export const api = {
     if (diet && diet !== "all") params.set("diet", diet);
     return req(`/api/search?${params.toString()}`);
   },
-  recommend: (weeklyBudget, skippedSlots, useLiveData = true, diet = "all") =>
+  restaurants: (q = "") => {
+    const params = new URLSearchParams();
+    if (q.trim()) params.set("q", q.trim());
+    const qs = params.toString();
+    return req(`/api/restaurants${qs ? `?${qs}` : ""}`);
+  },
+  restaurantMenu: (restaurantId, { diet = "all", name = "" } = {}) => {
+    const params = new URLSearchParams();
+    if (diet && diet !== "all") params.set("diet", diet);
+    if (name) params.set("name", name);
+    const qs = params.toString();
+    return req(`/api/restaurants/${encodeURIComponent(restaurantId)}/menu${qs ? `?${qs}` : ""}`);
+  },
+  recommend: (
+    weeklyBudget,
+    skippedSlots,
+    useLiveData = true,
+    diet = "all",
+    mode = "healthiest",
+    pinnedSlots = []
+  ) =>
     req("/api/recommend", {
       method: "POST",
       body: JSON.stringify({
@@ -32,6 +52,8 @@ export const api = {
         skipped_slots: skippedSlots,
         use_live_data: useLiveData,
         diet,
+        mode,
+        pinned_slots: pinnedSlots,
       }),
     }),
   cart: (slots, pickupPointId) =>
@@ -39,9 +61,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ slots, pickup_point_id: pickupPointId }),
     }),
-  chat: (messages) =>
+  chat: (messages, planContext = null) =>
     req("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ messages }),
+      body: JSON.stringify({ messages, plan_context: planContext }),
     }),
 };

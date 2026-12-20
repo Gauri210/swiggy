@@ -31,9 +31,20 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from data import MOCK_MENU, MEALS, DAYS, PICKUP_POINTS, DELIVERY_FEE_ALONE, DELIVERY_FEE_BATCHED, CARTS, SURVEY_STATS
-from planner import build_plan, filter_by_diet, VALID_DIETS
-from swiggy_mcp import try_live_menu_for_slot, search_menu, get_addresses, SwiggyMCPUnavailable, call_tool_raw, DEFAULT_LAT, DEFAULT_LNG, _MEAL_QUERY_TERMS
+from data import MOCK_MENU, MEALS, DAYS, PICKUP_POINTS, DELIVERY_FEE_ALONE, DELIVERY_FEE_BATCHED, CARTS, SURVEY_STATS, RESTAURANTS
+from planner import build_plan, filter_by_diet, VALID_DIETS, VALID_MODES
+from swiggy_mcp import (
+    try_live_menu_for_slot,
+    search_menu,
+    search_restaurants,
+    get_restaurant_menu,
+    get_addresses,
+    SwiggyMCPUnavailable,
+    call_tool_raw,
+    DEFAULT_LAT,
+    DEFAULT_LNG,
+    _MEAL_QUERY_TERMS,
+)
 import swiggy_mcp
 from chat import chat_reply, ChatUnavailable
 
@@ -64,12 +75,14 @@ async def swiggy_status():
     token_set = bool(os.environ.get("SWIGGY_MCP_TOKEN"))
     if not token_set:
         return {"token_set": False, "live": False, "detail": "SWIGGY_MCP_TOKEN not set in this environment"}
-    try:
-        addresses = await get_addresses()
-    except SwiggyMCPUnavailable as exc:
-        return {"token_set": True, "live": False, "step": "get_addresses", "detail": str(exc)}
-
-    address_id = (addresses[0].get("id") or addresses[0].get("addressId")) if addresses else None
+    addresses = []
+    address_id = None
+    if swiggy_mcp.USE_SAVED_ADDRESS:
+        try:
+            addresses = await get_addresses()
+        except SwiggyMCPUnavailable as exc:
+            return {"token_set": True, "live": False, "step": "get_addresses", "detail": str(exc)}
+        address_id = (addresses[0].get("id") or addresses[0].get("addressId")) if addresses else None
     try:
         # Try the SAME short term pool the real app uses (not one hardcoded
         # term), and report every attempt's envelope so we can see exactly
@@ -154,17 +167,88 @@ async def search(meal: str, q: str = "", diet: str = "all"):
     }
 
 
+@app.get("/api/restaurants")
+async def list_restaurants(q: str = ""):
+    """Real Swiggy Food MCP `search_restaurants` discovery endpoint, with
+    sample fallback when Swiggy is unreachable or rate-limited."""
+    clean_q = (q or "").strip()
+    live = await search_restaurants(query=clean_q)
+    if live:
+        return {"query": clean_q, "restaurants": live, "source": "swiggy_mcp"}
+
+    fallback = []
+    ql = clean_q.lower()
+    for name, info in RESTAURANTS.items():
+        cuisine_str = info.get("cuisine", "")
+        if ql and ql not in name.lower() and ql not in cuisine_str.lower():
+            continue
+        fallback.append({
+            "id": name,
+            "name": name,
+            "area": "Campus area (sample)",
+            "rating": None,
+            "cuisines": [c.strip() for c in cuisine_str.split("/") if c.strip()],
+            "distance_km": None,
+            "delivery_time": None,
+            "availability_status": "OPEN",
+            "is_open": True,
+        })
+    return {
+        "query": clean_q,
+        "restaurants": fallback,
+        "source": "mock",
+        "live_data_detail": swiggy_mcp.last_error,
+    }
+
+
+@app.get("/api/restaurants/{restaurant_id}/menu")
+async def restaurant_menu(restaurant_id: str, diet: str = "all", name: str = ""):
+    """Real Swiggy Food MCP `get_restaurant_menu` endpoint, flattened and
+    filtered by diet (all | veg | non_veg | jain)."""
+    clean_diet = (diet or "all").lower()
+    if clean_diet not in VALID_DIETS:
+        raise HTTPException(400, f"diet must be one of {list(VALID_DIETS)}")
+
+    live = await get_restaurant_menu(restaurant_id, restaurant_name=name or restaurant_id)
+    if live:
+        return {
+            "restaurant_id": restaurant_id,
+            "diet": clean_diet,
+            "items": filter_by_diet(live, clean_diet),
+            "source": "swiggy_mcp",
+        }
+
+    # Sample fallback matching the restaurant name/id
+    target = (name or restaurant_id).lower()
+    fallback = [
+        item
+        for meal_items in MOCK_MENU.values()
+        for item in meal_items
+        if item["restaurant"].lower() == target
+    ]
+    return {
+        "restaurant_id": restaurant_id,
+        "diet": clean_diet,
+        "items": filter_by_diet(fallback, clean_diet),
+        "source": "mock",
+        "live_data_detail": swiggy_mcp.last_error,
+    }
+
+
 class RecommendRequest(BaseModel):
     weekly_budget: float
     skipped_slots: list[dict]  # [{"day": "Mon", "meal": "Dinner"}, ...]
     use_live_data: bool = True
     diet: str = "all"
+    mode: str = "healthiest"
+    pinned_slots: list[dict] = []  # [{"day": "Mon", "meal": "Dinner", "item": {...}}, ...]
 
 
 @app.post("/api/recommend")
 async def recommend(req: RecommendRequest):
-    """Builds the weekly plan: healthiest option per skipped slot, downgraded
-    as needed to fit the budget."""
+    """Builds the weekly plan: healthiest/balanced/cheapest option per skipped
+    slot with variety and optional pinned meals, downgraded as needed to fit
+    the budget."""
     if not req.skipped_slots:
         raise HTTPException(400, "skipped_slots must be non-empty")
     for s in req.skipped_slots:
@@ -173,6 +257,9 @@ async def recommend(req: RecommendRequest):
     clean_diet = (req.diet or "all").lower()
     if clean_diet not in VALID_DIETS:
         raise HTTPException(400, f"diet must be one of {list(VALID_DIETS)}")
+    clean_mode = (req.mode or "healthiest").lower()
+    if clean_mode not in VALID_MODES:
+        raise HTTPException(400, f"mode must be one of {list(VALID_MODES)}")
 
     menu_by_meal = None
     source = "mock"
@@ -191,7 +278,14 @@ async def recommend(req: RecommendRequest):
                 menu_by_meal[meal] = shared_live
             source = "swiggy_mcp"
 
-    plan = build_plan(req.skipped_slots, req.weekly_budget, menu_by_meal, diet=clean_diet)
+    plan = build_plan(
+        req.skipped_slots,
+        req.weekly_budget,
+        menu_by_meal,
+        diet=clean_diet,
+        mode=clean_mode,
+        pinned_slots=req.pinned_slots,
+    )
     plan["source"] = source
     if source == "mock" and req.use_live_data:
         # Surfaces WHY it fell back instead of staying a silent mystery.
@@ -245,6 +339,7 @@ def cart(req: CartRequest):
 
 class ChatRequest(BaseModel):
     messages: list[dict]  # [{"role": "user"|"assistant", "content": str}, ...]
+    plan_context: dict | None = None
 
 
 @app.post("/api/chat")
@@ -256,7 +351,7 @@ async def chat(req: ChatRequest):
     if not req.messages:
         raise HTTPException(400, "messages must be non-empty")
     try:
-        result = await chat_reply(req.messages)
+        result = await chat_reply(req.messages, plan_context=req.plan_context)
         return {**result, "available": True}
     except ChatUnavailable as exc:
         return {

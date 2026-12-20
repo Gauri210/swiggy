@@ -8,23 +8,35 @@ const DIET_OPTIONS = [
   { id: "jain", label: "Jain" },
 ];
 
+const MODE_OPTIONS = [
+  { id: "healthiest", label: "Healthiest" },
+  { id: "balanced", label: "Balanced" },
+  { id: "cheapest", label: "Cheapest" },
+];
+
 function DietBadge({ item }) {
   if (item.jain_likely) {
-    return (
+    const hasPinned = plan.slots.some((s) => s.pinned);
+
+  return (
       <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
         Veg · Likely Jain
       </span>
     );
   }
   if (item.is_veg === true) {
-    return (
+    const hasPinned = plan.slots.some((s) => s.pinned);
+
+  return (
       <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-green-50 text-green-700 border border-green-200">
         Veg
       </span>
     );
   }
   if (item.is_veg === false) {
-    return (
+    const hasPinned = plan.slots.some((s) => s.pinned);
+
+  return (
       <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200">
         Non-veg
       </span>
@@ -37,6 +49,10 @@ export default function Plan({
   plan,
   diet = "all",
   onDietChange,
+  mode = "healthiest",
+  onModeChange,
+  onTogglePin,
+  onReoptimize,
   planLoading = false,
   onBack,
   onContinue,
@@ -91,13 +107,17 @@ export default function Plan({
     .map((slot, index) => ({ slot, index }))
     .filter(({ slot }) => {
       if (!cleanPlanQuery) return true;
-      return (
+      const hasPinned = plan.slots.some((s) => s.pinned);
+
+  return (
         slot.item.name.toLowerCase().includes(cleanPlanQuery) ||
         slot.item.restaurant.toLowerCase().includes(cleanPlanQuery) ||
         slot.day.toLowerCase().includes(cleanPlanQuery) ||
         slot.meal.toLowerCase().includes(cleanPlanQuery)
       );
     });
+
+  const hasPinned = plan.slots.some((s) => s.pinned);
 
   return (
     <div className="flex flex-col gap-4">
@@ -149,6 +169,35 @@ export default function Plan({
             </button>
           ))}
         </div>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex gap-1.5 flex-wrap">
+            {MODE_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={planLoading}
+                onClick={() => onModeChange && onModeChange(opt.id)}
+                className={`text-[11px] px-2.5 py-1 rounded-full border font-medium transition ${
+                  mode === opt.id
+                    ? "bg-swiggy-dark text-white border-swiggy-dark"
+                    : "bg-neutral-50 text-neutral-600 border-neutral-200 hover:border-swiggy-dark"
+                } ${planLoading ? "opacity-60 cursor-wait" : ""}`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          {hasPinned && onReoptimize && (
+            <button
+              type="button"
+              disabled={planLoading}
+              onClick={onReoptimize}
+              className="text-[11px] font-semibold text-swiggy-orange hover:underline disabled:opacity-50"
+            >
+              Re-optimize unlocked
+            </button>
+          )}
+        </div>
         {diet === "jain" && (
           <p className="text-[11px] bg-emerald-50 text-emerald-800 rounded-lg px-2.5 py-1.5 border border-emerald-200">
             Jain filter is a name-based heuristic (veg items excluding onion, garlic, potato &amp;
@@ -190,7 +239,9 @@ export default function Plan({
             const cacheKey = `${slot.meal}::${diet}::${swapQuery.trim().toLowerCase()}`;
             const options = altOptions[cacheKey] || [];
             const source = altSource[cacheKey];
-            return (
+            const hasPinned = plan.slots.some((s) => s.pinned);
+
+  return (
               <div key={`${slot.day}-${slot.meal}`} className="border border-neutral-200 rounded-xl p-3 flex flex-col gap-2">
                 <div className="flex justify-between items-start gap-2">
                   <div className="min-w-0">
@@ -202,9 +253,15 @@ export default function Plan({
                     </div>
                     <div className="font-semibold text-swiggy-dark mt-0.5">{slot.item.name}</div>
                     <div className="text-xs text-neutral-500">
-                      {slot.item.restaurant}
-                      {slot.item.restaurant_area ? ` · ${slot.item.restaurant_area}` : ""}
-                      {slot.item.rating ? ` · ★ ${slot.item.rating}` : ""}
+                      {[
+                        slot.item.restaurant,
+                        slot.item.restaurant_area,
+                        slot.item.rating ? `★ ${slot.item.rating}` : null,
+                        slot.item.distance_km ? `${slot.item.distance_km} km` : null,
+                        slot.item.delivery_time,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
                     </div>
                   </div>
                   <div className="text-right shrink-0">
@@ -218,12 +275,27 @@ export default function Plan({
                     </span>
                   </div>
                 </div>
-                <button
-                  onClick={() => openSwap(i, slot.meal)}
-                  className="text-xs font-semibold text-swiggy-orange self-start"
-                >
-                  {open ? "Hide options" : "Swap meal"}
-                </button>
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    onClick={() => openSwap(i, slot.meal)}
+                    className="text-xs font-semibold text-swiggy-orange"
+                  >
+                    {open ? "Hide options" : "Swap meal"}
+                  </button>
+                  {onTogglePin && (
+                    <button
+                      type="button"
+                      onClick={() => onTogglePin(i)}
+                      className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border transition ${
+                        slot.pinned
+                          ? "bg-swiggy-orange-soft text-swiggy-orange-dark border-swiggy-orange"
+                          : "text-neutral-500 border-neutral-200 hover:border-swiggy-orange"
+                      }`}
+                    >
+                      {slot.pinned ? "Pinned" : "Pin"}
+                    </button>
+                  )}
+                </div>
                 {open && (
                   <div className="flex flex-col gap-2 pt-1 border-t border-neutral-100">
                     <form

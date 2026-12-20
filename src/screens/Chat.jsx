@@ -7,7 +7,7 @@ const STARTERS = [
   "How much do I save using a pickup point for 5 orders?",
 ];
 
-export default function Chat() {
+export default function Chat({ planContext = null }) {
   const [messages, setMessages] = useState([
     {
       role: "assistant",
@@ -32,7 +32,10 @@ export default function Chat() {
     setInput("");
     setLoading(true);
     try {
-      const res = await api.chat(next.map(({ role, content }) => ({ role, content })));
+      const res = await api.chat(
+        next.map(({ role, content }) => ({ role, content })),
+        planContext
+      );
       setMessages([...next, { role: "assistant", content: res.reply }]);
       if (!res.available) setUnavailable(true);
     } catch {
@@ -53,6 +56,12 @@ export default function Chat() {
           A chat assistant on top of the same planner — grounded in real menu data, never makes up
           dishes or prices.
         </p>
+        {planContext?.meals?.length > 0 && (
+          <p className="text-[11px] text-good mt-1 font-medium">
+            Aware of your active {planContext.meals.length}-meal plan (₹{planContext.total} / ₹
+            {planContext.weekly_budget}).
+          </p>
+        )}
       </div>
 
       {unavailable && (
