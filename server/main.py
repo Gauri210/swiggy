@@ -97,7 +97,7 @@ async def swiggy_status():
                 args["longitude"] = DEFAULT_LNG
             envelope = await call_tool_raw("search_menu", args)
             attempts.append({"query": term, "envelope": envelope})
-            if envelope.get("data"):
+            if envelope.get("items") or envelope.get("data"):
                 break
         return {
             "token_set": True,

@@ -203,7 +203,13 @@ async def _call_tool(tool_name: str, arguments: dict) -> dict:
             raise SwiggyMCPUnavailable(f"no structuredContent/content in {tool_name} result: {result}")
         if structured.get("success") is False:
             raise SwiggyMCPUnavailable(f"{tool_name} returned success=false: {structured.get('message')}")
-        return structured.get("data") or {}
+        # Swiggy's search_menu returns the payload directly in structuredContent
+        # ({items, total, ...}) with NO {success, data} wrapper. Only unwrap
+        # `data` when that wrapper is actually present, otherwise the real
+        # items were discarded and every lookup silently fell back to mock.
+        if "data" in structured:
+            return structured.get("data") or {}
+        return structured
     except (httpx.HTTPError, ValueError) as exc:
         raise SwiggyMCPUnavailable(f"{tool_name}: {exc}") from exc
 
