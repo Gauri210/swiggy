@@ -79,6 +79,9 @@ _restaurant_menu_cache: dict[str, tuple[float, list[dict]]] = {}
 USE_SAVED_ADDRESS = os.environ.get("SWIGGY_USE_SAVED_ADDRESS", "false").lower() == "true"
 
 
+MAX_MENU_PAGES = 6  # 6 pages x 8 categories x 10 items
+
+
 class SwiggyMCPUnavailable(Exception):
     pass
 
@@ -374,7 +377,7 @@ def _normalize_restaurant(r: dict) -> dict:
 async def _native_get_restaurant_menu(
     restaurant_id: str,
     restaurant_name: str = "Restaurant",
-    limit: int = 40,
+    limit: int = 500,
 ) -> list[dict] | None:
     """Real Swiggy Food MCP tool: `get_restaurant_menu`.
     Fetches a restaurant's menu (categories -> items/subcategories) and
@@ -396,8 +399,30 @@ async def _native_get_restaurant_menu(
             args["latitude"] = DEFAULT_LAT
             args["longitude"] = DEFAULT_LNG
 
-        data = await _call_tool("get_restaurant_menu", args)
+        # Swiggy paginates by CATEGORY (default 5/page, max 8) and caps each
+        # category at 10 items, so fetch every page, not just the first.
+        args["pageSize"] = 8
+        data = await _call_tool("get_restaurant_menu", {**args, "page": 1})
+        rest_info = data.get("restaurant") if isinstance(data, dict) else None
+        if isinstance(rest_info, dict) and rest_info.get("name"):
+            restaurant_name = rest_info["name"]
         items = _flatten_restaurant_menu(data, restaurant_name)
+        total_cats = data.get("totalCategories") if isinstance(data, dict) else None
+        pages = 1
+        if isinstance(total_cats, int) and total_cats > 8:
+            pages = min(-(-total_cats // 8), MAX_MENU_PAGES)
+        elif isinstance(data, dict) and data.get("hasMore"):
+            pages = 2
+        if pages > 1:
+            more = await asyncio.gather(
+                *(_call_tool("get_restaurant_menu", {**args, "page": n}) for n in range(2, pages + 1)),
+                return_exceptions=True,
+            )
+            for page_data in more:
+                if isinstance(page_data, dict):
+                    items.extend(_flatten_restaurant_menu(page_data, restaurant_name))
+        seen_ids = set()
+        items = [i for i in items if not (i["id"] in seen_ids or seen_ids.add(i["id"]))]
         if items:
             _restaurant_menu_cache[cache_key] = (now, items)
             last_error = None
@@ -637,6 +662,7 @@ def _estimate_health(dish_name: str) -> int:
 # ---------------------------------------------------------------------------
 _DISCOVER_TERMS = ["thali", "biryani", "rice", "paneer", "dosa", "sandwich"]
 _derived_menus: dict[str, list[dict]] = {}
+_DISCOVER_CUISINES = ["north indian", "south indian", "biryani", "thali", "chinese", "healthy"]
 
 
 async def _derive_restaurants(query: str, limit: int) -> list[dict]:
@@ -683,7 +709,17 @@ async def _derive_restaurants(query: str, limit: int) -> list[dict]:
 
 async def search_restaurants(query: str = "", limit: int = 20) -> list[dict] | None:
     global last_error
-    live = await _native_search_restaurants(query, limit)
+    if (query or "").strip():
+        live = await _native_search_restaurants(query, limit)
+    else:
+        # Swiggy rejects an empty query, so browse with several cuisines.
+        merged: dict[str, dict] = {}
+        for res in await asyncio.gather(
+            *(_native_search_restaurants(t, limit) for t in _DISCOVER_CUISINES)
+        ):
+            for r in res or []:
+                merged.setdefault(r["id"], r)
+        live = sorted(merged.values(), key=lambda r: -(r.get("rating") or 0))[:limit] or None
     if live:
         return live
     native_err = last_error
@@ -700,7 +736,7 @@ async def search_restaurants(query: str = "", limit: int = 20) -> list[dict] | N
 
 
 async def get_restaurant_menu(
-    restaurant_id: str, restaurant_name: str = "Restaurant", limit: int = 40
+    restaurant_id: str, restaurant_name: str = "Restaurant", limit: int = 500
 ) -> list[dict] | None:
     global last_error
     live = await _native_get_restaurant_menu(restaurant_id, restaurant_name, limit)
