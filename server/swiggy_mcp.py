@@ -205,7 +205,9 @@ async def _call_tool(tool_name: str, arguments: dict) -> dict:
         if structured is None:
             raise SwiggyMCPUnavailable(f"no structuredContent/content in {tool_name} result: {result}")
         if structured.get("success") is False:
-            raise SwiggyMCPUnavailable(f"{tool_name} returned success=false: {structured.get('message')}")
+            err = structured.get("error")
+            detail = (err.get("message") if isinstance(err, dict) else err) or structured.get("message") or structured
+            raise SwiggyMCPUnavailable(f"{tool_name} returned success=false: {detail}")
         # Swiggy's search_menu returns the payload directly in structuredContent
         # ({items, total, ...}) with NO {success, data} wrapper. Only unwrap
         # `data` when that wrapper is actually present, otherwise the real
