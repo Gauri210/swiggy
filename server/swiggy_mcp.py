@@ -293,7 +293,7 @@ async def search_menu(query: str, address_id: str | None = None) -> list[dict]:
     return []
 
 
-async def search_restaurants(query: str = "", limit: int = 20) -> list[dict] | None:
+async def _native_search_restaurants(query: str = "", limit: int = 20) -> list[dict] | None:
     """Real Swiggy Food MCP tool: `search_restaurants`.
     Searches nearby restaurants by keyword/cuisine/name (or broad candidate
     pool when `query` is empty). Cached in memory to avoid 429s."""
@@ -371,7 +371,7 @@ def _normalize_restaurant(r: dict) -> dict:
     }
 
 
-async def get_restaurant_menu(
+async def _native_get_restaurant_menu(
     restaurant_id: str,
     restaurant_name: str = "Restaurant",
     limit: int = 40,
@@ -627,3 +627,101 @@ def _estimate_health(dish_name: str) -> int:
     if any(w in name for w in ["fried", "biryani", "butter", "cheese"]):
         return 2
     return 3
+
+# ---------------------------------------------------------------------------
+# Restaurants derived from search_menu.
+# The dedicated search_restaurants / get_restaurant_menu tools may be missing
+# or return an unknown shape. search_menu is known to work and every item
+# carries restaurant_id / name / area / rating / delivery time / distance, so
+# restaurants (and their menus) are built from it as a reliable fallback.
+# ---------------------------------------------------------------------------
+_DISCOVER_TERMS = ["thali", "biryani", "rice", "paneer", "dosa", "sandwich"]
+_derived_menus: dict[str, list[dict]] = {}
+
+
+async def _derive_restaurants(query: str, limit: int) -> list[dict]:
+    global last_error
+    address_id = await _resolve_address_id()
+    terms = [query] if query else _DISCOVER_TERMS
+    results = await asyncio.gather(
+        *(search_menu(t, address_id) for t in terms), return_exceptions=True
+    )
+    rests: dict[str, dict] = {}
+    for res in results:
+        if isinstance(res, Exception):
+            last_error = str(res)
+            continue
+        for raw in res:
+            if not isinstance(raw, dict):
+                continue
+            rid = str(raw.get("restaurant_id") or raw.get("restaurant_name") or "")
+            if not rid:
+                continue
+            norm = _normalize_live_item(raw)
+            if rid not in rests:
+                try:
+                    rating = float(raw.get("restaurant_rating"))
+                except (TypeError, ValueError):
+                    rating = None
+                rests[rid] = {
+                    "id": rid,
+                    "name": raw.get("restaurant_name") or "Restaurant",
+                    "area": raw.get("restaurant_area"),
+                    "rating": rating,
+                    "cuisines": [],
+                    "distance_km": raw.get("distanceKm"),
+                    "delivery_time": raw.get("deliveryTimeRange"),
+                    "availability_status": "OPEN",
+                    "is_open": True,
+                }
+            menu = _derived_menus.setdefault(rid, [])
+            if all(m["id"] != norm["id"] for m in menu):
+                menu.append(norm)
+    out = sorted(rests.values(), key=lambda r: (-(r["rating"] or 0), r["distance_km"] or 99))
+    return out[:limit]
+
+
+async def search_restaurants(query: str = "", limit: int = 20) -> list[dict] | None:
+    global last_error
+    live = await _native_search_restaurants(query, limit)
+    if live:
+        return live
+    native_err = last_error
+    try:
+        derived = await _derive_restaurants((query or "").strip(), limit)
+    except SwiggyMCPUnavailable as exc:
+        last_error = f"{native_err}; {exc}"
+        return None
+    if derived:
+        last_error = None
+        return derived
+    last_error = native_err or "no restaurants found"
+    return None
+
+
+async def get_restaurant_menu(
+    restaurant_id: str, restaurant_name: str = "Restaurant", limit: int = 40
+) -> list[dict] | None:
+    global last_error
+    live = await _native_get_restaurant_menu(restaurant_id, restaurant_name, limit)
+    if live:
+        return live
+    native_err = last_error
+    items = _derived_menus.get(str(restaurant_id))
+    if not items:
+        # Cold start / different instance: rebuild by searching the name.
+        try:
+            raw = await search_menu(restaurant_name, await _resolve_address_id())
+        except SwiggyMCPUnavailable as exc:
+            last_error = f"{native_err}; {exc}"
+            return None
+        items = [
+            _normalize_live_item(r)
+            for r in raw
+            if isinstance(r, dict) and str(r.get("restaurant_id")) == str(restaurant_id)
+        ]
+    if items:
+        last_error = None
+        return items[:limit]
+    last_error = native_err or f"no menu items for '{restaurant_name}'"
+    return None
