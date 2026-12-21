@@ -22,7 +22,6 @@ const PRICE_OPTIONS = [
   { value: 200, label: "≤ ₹200" },
 ];
 
-const QUICK_CRAVINGS = ["biryani", "thali", "paneer", "rice", "roti"];
 
 const SORT_OPTIONS = [
   { id: "recommended", label: "Recommended" },
@@ -233,32 +232,6 @@ export default function Discover({
           >
             All restaurants
           </button>
-        </div>
-      )}
-
-      {!activeRestaurant && (
-        <div className="flex gap-1.5 flex-wrap">
-          {QUICK_CRAVINGS.map((term) => (
-            <button
-              key={term}
-              type="button"
-              onClick={() => {
-                setQuery(term);
-                if (browseMode === "restaurants") {
-                  runRestaurantSearch(term);
-                } else {
-                  runSearch(term, diet);
-                }
-              }}
-              className={`text-[11px] px-2.5 py-1 rounded-full border transition ${
-                submittedQuery.toLowerCase() === term
-                  ? "border-swiggy-orange bg-swiggy-orange-soft text-swiggy-orange-dark font-semibold"
-                  : "border-neutral-200 bg-neutral-50 text-neutral-600 hover:border-swiggy-orange"
-              }`}
-            >
-              {term}
-            </button>
-          ))}
         </div>
       )}
 

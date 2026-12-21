@@ -465,6 +465,15 @@ def _first(d: dict, *keys, default=None):
 # or location problem.
 _MEAL_QUERY_TERMS = ["biryani", "thali", "rice", "roti", "paneer"]
 
+# Per-meal search terms so Breakfast/Snacks/Lunch/Dinner don't all get the
+# same dishes. Searched in PARALLEL and merged (one round-trip of latency).
+_MEAL_TERMS_BY_SLOT = {
+    "Breakfast": ["poha", "idli", "upma", "paratha"],
+    "Lunch": ["thali", "dal rice", "rajma chawal", "paneer"],
+    "Snacks": ["sandwich", "sprouts", "frankie", "samosa"],
+    "Dinner": ["thali", "khichdi", "roti sabzi", "pulao"],
+}
+
 # Set whenever a live lookup fails, so callers (e.g. /api/swiggy-status or
 # /api/recommend) can report *why* it fell back to mock instead of just
 # silently doing so — this was the actual blind spot before.
@@ -474,7 +483,7 @@ last_error: str | None = None
 async def try_live_menu_for_slot(
     meal_type: str,
     query: str | None = None,
-    limit: int = 20,
+    limit: int = 40,
 ) -> list[dict] | None:
     """Best-effort: searches real menu items (for `query` if provided, else
     the short `_MEAL_QUERY_TERMS` pool), caches results in-memory to avoid
@@ -484,7 +493,7 @@ async def try_live_menu_for_slot(
     available before ever falling back to mock data."""
     global last_error
     clean_query = (query or "").strip()
-    cache_key = clean_query.lower() if clean_query else "__default_pool__"
+    cache_key = clean_query.lower() if clean_query else f"__pool__{meal_type}"
     cached = _menu_cache.get(cache_key)
     now = time.monotonic()
     if cached and (now - cached[0]) < MENU_CACHE_TTL_SECONDS:
@@ -500,12 +509,22 @@ async def try_live_menu_for_slot(
                 last_error = f"no live results for query '{clean_query}'"
                 return cached[1][:limit] if cached else None
         else:
-            for term in _MEAL_QUERY_TERMS:
-                raw_items = await search_menu(term, address_id)
-                if raw_items:
-                    break
+            terms = _MEAL_TERMS_BY_SLOT.get(meal_type, _MEAL_QUERY_TERMS)
+            results = await asyncio.gather(
+                *(search_menu(t, address_id) for t in terms), return_exceptions=True
+            )
+            seen = set()
+            for res in results:
+                if isinstance(res, Exception):
+                    last_error = str(res)
+                    continue
+                for it in res:
+                    key = it.get("menu_item_id") or it.get("id") or it.get("name")
+                    if key not in seen:
+                        seen.add(key)
+                        raw_items.append(it)
             if not raw_items:
-                last_error = f"no results for any of {_MEAL_QUERY_TERMS}"
+                last_error = f"no results for any of {terms}"
                 return cached[1][:limit] if cached else None
 
         items = [_normalize_live_item(item) for item in raw_items if isinstance(item, dict)]

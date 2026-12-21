@@ -265,17 +265,15 @@ async def recommend(req: RecommendRequest):
     source = "mock"
     if req.use_live_data:
         menu_by_meal = {}
-        # All meal slots share the same short _MEAL_QUERY_TERMS pool, so fetch
-        # once per /api/recommend call to avoid 4x redundant Swiggy round-trips
-        # (prevents 429 rate-limits and serverless timeouts).
         unique_meals = list({s["meal"] for s in req.skipped_slots})
-        try:
-            shared_live = await try_live_menu_for_slot(unique_meals[0])
-        except SwiggyMCPUnavailable:
-            shared_live = None
-        if shared_live:
-            for meal in unique_meals:
-                menu_by_meal[meal] = shared_live
+        for meal in unique_meals:
+            try:
+                live = await try_live_menu_for_slot(meal)
+            except SwiggyMCPUnavailable:
+                live = None
+            if live:
+                menu_by_meal[meal] = live
+        if menu_by_meal:
             source = "swiggy_mcp"
 
     plan = build_plan(
