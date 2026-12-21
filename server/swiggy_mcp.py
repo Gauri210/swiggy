@@ -249,8 +249,8 @@ async def get_addresses() -> list[dict]:
     return data.get("addresses", [])
 
 
-async def _resolve_address_id() -> str | None:
-    if not USE_SAVED_ADDRESS:
+async def _resolve_address_id(force: bool = False) -> str | None:
+    if not USE_SAVED_ADDRESS and not force:
         return None
     # Cache the outcome even when it's "no address found" — without this,
     # an account with zero saved addresses called get_addresses on every
@@ -258,7 +258,7 @@ async def _resolve_address_id() -> str | None:
     # exactly what burned through Swiggy's rate limit (429s) during
     # testing. One lookup per server instance lifetime is enough; we fall
     # back to DEFAULT_LAT/LNG regardless once we know there's no address.
-    if _state.get("address_resolved"):
+    if _state.get("address_resolved") and (_state.get("address_id") or not force):
         return _state.get("address_id")
     try:
         addresses = await get_addresses()
@@ -404,7 +404,23 @@ async def _native_get_restaurant_menu(
         # Swiggy paginates by CATEGORY (default 5/page, max 8) and caps each
         # category at 10 items, so fetch every page, not just the first.
         args["pageSize"] = 8
-        data = await _call_tool("get_restaurant_menu", {**args, "page": 1})
+        try:
+            data = await _call_tool("get_restaurant_menu", {**args, "page": 1})
+        except SwiggyMCPUnavailable as exc:
+            # get_restaurant_menu insists on a saved addressId (lat/long is
+            # rejected despite the docs). Look one up and retry.
+            if "addressId" not in str(exc) or "addressId" in args:
+                raise
+            forced = await _resolve_address_id(force=True)
+            if not forced:
+                raise SwiggyMCPUnavailable(
+                    "Swiggy needs a saved delivery address on this account for full menus. "
+                    "Add one in the Swiggy app, then mint a new token."
+                ) from exc
+            args.pop("latitude", None)
+            args.pop("longitude", None)
+            args["addressId"] = forced
+            data = await _call_tool("get_restaurant_menu", {**args, "page": 1})
         rest_info = data.get("restaurant") if isinstance(data, dict) else None
         if isinstance(rest_info, dict) and rest_info.get("name"):
             restaurant_name = rest_info["name"]
